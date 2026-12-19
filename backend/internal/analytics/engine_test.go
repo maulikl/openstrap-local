@@ -1,0 +1,698 @@
+package analytics
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"openstrap-local/internal/model"
+	"openstrap-local/internal/sqlguard"
+	"openstrap-local/internal/store"
+)
+
+func ptrI(v int64) *int64     { return &v }
+func ptrF(v float64) *float64 { return &v }
+
+const testBaseMs = int64(1767571200000) // 2026-01-05T00:00:00Z
+
+func openTestEngine(t *testing.T) (*Engine, *store.Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "meta.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := Open(dir)
+	if err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = eng.Close()
+		_ = st.Close()
+	})
+	return eng, st, dir
+}
+
+func oneHzRowsForTest(n int) []OneHzRow {
+	day := testBaseMs / 86400000
+	rows := make([]OneHzRow, 0, n)
+	for i := 0; i < n; i++ {
+		ts := testBaseMs + int64(i)*1000
+		rows = append(rows, OneHzRow{
+			DeviceID: "dev1", TsMs: ts, RecTs: testBaseMs/1000 + int64(i),
+			Counter: ptrI(int64(i)), Hr: ptrI(int64(60 + i%10)),
+			Ax: ptrF(0.1), Ay: ptrF(-0.2), Az: ptrF(0.98),
+			SkinTempC: ptrF(33 + float64(i%5)*0.5), DynAccelG: ptrF(0.2),
+			SignalQualityLogvar: ptrF(-3.5), BandSleepState: ptrI(1),
+			StepCount: ptrI(int64(100 + i)), DeviceFamily: "gen5", Source: "band",
+			UTCDay: day,
+		})
+	}
+	return rows
+}
+
+var rrTestVals = []int64{800, 860, 820, 2500, 810, 900, 1010, 200, 800, 830}
+
+func rrRowsForTest() []RRRow {
+	day := testBaseMs / 86400000
+	rows := make([]RRRow, 0, len(rrTestVals))
+	for i, v := range rrTestVals {
+		ts := testBaseMs + int64(i)*1000
+		rows = append(rows, RRRow{
+			DeviceID: "dev1", TsMs: ts, RecTs: testBaseMs/1000 + int64(i),
+			BeatIndex: int64(i), RRMs: ptrI(v), RRTSMs: ptrI(ts + v),
+			DeviceFamily: "gen5", Source: "band", BeatTSMs: ptrI(ts), UTCDay: day,
+		})
+	}
+	return rows
+}
+
+func toI64(t *testing.T, v any) int64 {
+	t.Helper()
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int32:
+		return int64(x)
+	case int:
+		return int64(x)
+	case float64:
+		return int64(x)
+	default:
+		t.Fatalf("not an integer: %T %v", v, v)
+		return 0
+	}
+}
+
+func approx(t *testing.T, name string, got, want, tol float64) {
+	t.Helper()
+	if math.IsNaN(got) || math.Abs(got-want) > tol {
+		t.Fatalf("%s = %v, want %v (±%v)", name, got, want, tol)
+	}
+}
+
+func expectedRRMetrics() (mean, rmssd, sdnn, pnn50 float64) {
+	var all []float64
+	var validDiff []float64
+	for i, v := range rrTestVals {
+		all = append(all, float64(v))
+		if i == 0 {
+			continue
+		}
+		prev := rrTestVals[i-1]
+		if v >= 300 && v <= 2000 && prev >= 300 && prev <= 2000 {
+			d := float64(v - prev)
+			if math.Abs(d) <= 300 {
+				validDiff = append(validDiff, d)
+			}
+		}
+	}
+	var sum float64
+	for _, v := range all {
+		sum += v
+	}
+	mean = sum / float64(len(all))
+	var dsum float64
+	for _, d := range validDiff {
+		dsum += d * d
+	}
+	rmssd = math.Sqrt(dsum / float64(len(validDiff)))
+	var over50 int
+	for _, d := range validDiff {
+		if math.Abs(d) > 50 {
+			over50++
+		}
+	}
+	pnn50 = 100 * float64(over50) / float64(len(validDiff))
+	var inRange []float64
+	for _, v := range all {
+		if v >= 300 && v <= 2000 {
+			inRange = append(inRange, v)
+		}
+	}
+	var s float64
+	for _, v := range inRange {
+		s += v
+	}
+	m := s / float64(len(inRange))
+	var sq float64
+	for _, v := range inRange {
+		d := v - m
+		sq += d * d
+	}
+	sdnn = math.Sqrt(sq / float64(len(inRange)-1))
+	return
+}
+
+func TestParquetWriteMergeRollupAndRawQueries(t *testing.T) {
+	ctx := context.Background()
+	eng, st, dataDir := openTestEngine(t)
+	day := testBaseMs / 86400000
+	key := PartitionKey{DeviceID: "dev1", UTCDay: day, Date: "2026-01-05"}
+
+	// --- 1 Hz partition + 1-minute rollup ---
+	rows := oneHzRowsForTest(120)
+	n, err := eng.WriteOneHzPartitions(ctx, map[PartitionKey][]OneHzRow{key: rows})
+	if err != nil || n != 120 {
+		t.Fatalf("WriteOneHzPartitions = %d, %v", n, err)
+	}
+	onehzPath := filepath.Join(dataDir, "parquet", "onehz", "device_id=dev1", "utc_day=2026-01-05", "data.parquet")
+	rollupPath := filepath.Join(dataDir, "parquet", "rollups", "one_min", "device_id=dev1", "utc_day=2026-01-05", "data.parquet")
+	if _, err := os.Stat(onehzPath); err != nil {
+		t.Fatalf("onehz parquet missing: %v", err)
+	}
+	if _, err := os.Stat(rollupPath); err != nil {
+		t.Fatalf("rollup parquet missing: %v", err)
+	}
+	if eng.ParquetBytes() <= 0 {
+		t.Fatal("ParquetBytes should be positive")
+	}
+	assertRawCounts := func(wantOneHz, wantRR int64) {
+		t.Helper()
+		o, r, _, _, has, err := eng.Counts(ctx)
+		if err != nil || !has || o != wantOneHz || r != wantRR {
+			t.Fatalf("Counts = onehz=%d rr=%d has=%v err=%v, want %d/%d", o, r, has, err, wantOneHz, wantRR)
+		}
+	}
+	assertRawCounts(120, 0)
+
+	// Idempotent re-write of the same 1 Hz rows.
+	n, err = eng.WriteOneHzPartitions(ctx, map[PartitionKey][]OneHzRow{key: rows})
+	if err != nil || n != 120 {
+		t.Fatalf("second WriteOneHzPartitions = %d, %v", n, err)
+	}
+	assertRawCounts(120, 0)
+	res, err := eng.Query(ctx, `SELECT COUNT(*) AS n FROM onehz`, 10)
+	if err != nil || res.RowCount != 1 || toI64(t, res.Rows[0][0]) != 120 {
+		t.Fatalf("onehz count after idempotent write = %+v, %v", res, err)
+	}
+	roll, err := eng.Query(ctx, `SELECT minute_ts_ms, hr_min, hr_max, hr_count, steps_last, sleep_state_last
+		FROM one_min ORDER BY minute_ts_ms`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roll.RowCount != 2 {
+		t.Fatalf("one_min rows = %d, want 2: %+v", roll.RowCount, roll.Rows)
+	}
+	for i, row := range roll.Rows {
+		if toI64(t, row[0]) != testBaseMs+int64(i)*60000 {
+			t.Fatalf("minute ts row %d = %v", i, row[0])
+		}
+		if toI64(t, row[1]) != 60 || toI64(t, row[2]) != 69 || toI64(t, row[3]) != 60 {
+			t.Fatalf("rollup hr row %d = %v", i, row)
+		}
+	}
+	if toI64(t, roll.Rows[0][4]) != 159 || toI64(t, roll.Rows[0][5]) != 1 {
+		t.Fatalf("first rollup last values = %v", roll.Rows[0])
+	}
+	if toI64(t, roll.Rows[1][4]) != 219 || toI64(t, roll.Rows[1][5]) != 1 {
+		t.Fatalf("second rollup last values = %v", roll.Rows[1])
+	}
+
+	// Add one new row in a third minute; the merge keeps the old rows.
+	extra := OneHzRow{
+		DeviceID: "dev1", TsMs: testBaseMs + 120000, RecTs: testBaseMs/1000 + 120,
+		Counter: ptrI(120), Hr: ptrI(99), SkinTempC: ptrF(34.5), DynAccelG: ptrF(0.5),
+		SignalQualityLogvar: ptrF(-1.0), BandSleepState: ptrI(2), StepCount: ptrI(500),
+		DeviceFamily: "gen5", Source: "band", UTCDay: day,
+	}
+	if n, err := eng.WriteOneHzPartitions(ctx, map[PartitionKey][]OneHzRow{key: {extra}}); err != nil || n != 1 {
+		t.Fatalf("merge write = %d, %v", n, err)
+	}
+	assertRawCounts(121, 0)
+	roll, err = eng.Query(ctx, `SELECT COUNT(*) FROM one_min`, 10)
+	if err != nil || toI64(t, roll.Rows[0][0]) != 3 {
+		t.Fatalf("one_min count after merge = %+v, %v", roll, err)
+	}
+
+	// --- RR partition + idempotence ---
+	rrRows := rrRowsForTest()
+	n, err = eng.WriteRRPartitions(ctx, map[PartitionKey][]RRRow{key: rrRows})
+	if err != nil || n != 10 {
+		t.Fatalf("WriteRRPartitions = %d, %v", n, err)
+	}
+	n, err = eng.WriteRRPartitions(ctx, map[PartitionKey][]RRRow{key: rrRows})
+	if err != nil || n != 10 {
+		t.Fatalf("second WriteRRPartitions = %d, %v", n, err)
+	}
+	assertRawCounts(121, 10)
+	rrPath := filepath.Join(dataDir, "parquet", "rr", "device_id=dev1", "utc_day=2026-01-05", "data.parquet")
+	if _, err := os.Stat(rrPath); err != nil {
+		t.Fatalf("rr parquet missing: %v", err)
+	}
+
+	// --- RawRanges ---
+	if err := st.UpsertRawDay(ctx, day, 121, 10, true); err != nil {
+		t.Fatal(err)
+	}
+	ranges, err := eng.RawRanges(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ranges.HasRaw || ranges.TotalOneHzRows != 121 || ranges.TotalRRRows != 10 ||
+		ranges.MinTsMs != testBaseMs || ranges.MaxTsMs != testBaseMs+120000 {
+		t.Fatalf("RawRanges = %+v", ranges)
+	}
+	if len(ranges.Devices) != 1 || ranges.Devices[0] != "dev1" {
+		t.Fatalf("Devices = %v", ranges.Devices)
+	}
+	if len(ranges.AvailableDays) != 1 {
+		t.Fatalf("AvailableDays = %+v", ranges.AvailableDays)
+	}
+	av := ranges.AvailableDays[0]
+	if av.UTCDay != day || av.Date != "2026-01-05" || av.OneHzRows != 121 || av.RRRows != 10 || !av.FromArchive {
+		t.Fatalf("available day = %+v", av)
+	}
+
+	// --- HasOneHzOverlap ---
+	for _, tc := range []struct {
+		name     string
+		from, to int64
+		want     bool
+	}{
+		{"inside", testBaseMs + 1000, testBaseMs + 2000, true},
+		{"reversed", testBaseMs + 2000, testBaseMs + 1000, true},
+		{"before", testBaseMs - 10000, testBaseMs - 1, false},
+		{"after", testBaseMs + 200000, testBaseMs + 300000, false},
+	} {
+		got, err := eng.HasOneHzOverlap(ctx, tc.from, tc.to)
+		if err != nil || got != tc.want {
+			t.Errorf("HasOneHzOverlap(%s) = %v, %v, want %v", tc.name, got, err, tc.want)
+		}
+	}
+
+	// --- RawSeries: raw mode ---
+	series, err := eng.RawSeries(ctx, testBaseMs, testBaseMs+120000, nil, []string{"hr", "skin_temp_c"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if series.Mode != "raw" || series.TotalRows != 121 || len(series.Ts) != 121 || series.BucketMs != 0 {
+		t.Fatalf("raw series = mode=%s total=%d ts=%d bucket=%d", series.Mode, series.TotalRows, len(series.Ts), series.BucketMs)
+	}
+	if series.Ts[0] != testBaseMs || series.Ts[120] != testBaseMs+120000 {
+		t.Fatalf("raw series ts endpoints = %d..%d", series.Ts[0], series.Ts[120])
+	}
+	if len(series.Raw["hr"]) != 121 || len(series.Raw["skin_temp_c"]) != 121 {
+		t.Fatalf("raw arrays = hr:%d skin:%d", len(series.Raw["hr"]), len(series.Raw["skin_temp_c"]))
+	}
+	hrStats := series.Stats["hr"]
+	if hrStats == nil || hrStats.NonNullCount != 121 || hrStats.Min == nil || *hrStats.Min != 60 ||
+		hrStats.Max == nil || *hrStats.Max != 99 || hrStats.Mean == nil || hrStats.P50 == nil || hrStats.P95 == nil {
+		t.Fatalf("hr stats = %+v", hrStats)
+	}
+	if series.Stats["skin_temp_c"] == nil || series.Stats["skin_temp_c"].NonNullCount != 121 {
+		t.Fatalf("skin_temp stats = %+v", series.Stats["skin_temp_c"])
+	}
+
+	// RawSeries bucket/device filters.
+	filtered, err := eng.RawSeries(ctx, testBaseMs, testBaseMs+120000, strPtr("dev1"), []string{"hr"}, 4000)
+	if err != nil || filtered.TotalRows != 121 {
+		t.Fatalf("device-filtered RawSeries = %+v, %v", filtered, err)
+	}
+	none, err := eng.RawSeries(ctx, testBaseMs, testBaseMs+120000, strPtr("other"), []string{"hr"}, 4000)
+	if err != nil || none.TotalRows != 0 || len(none.Ts) != 0 {
+		t.Fatalf("unknown-device RawSeries = %+v, %v", none, err)
+	}
+
+	// --- RawSeries: bucketed mode ---
+	bucketed, err := eng.RawSeries(ctx, testBaseMs, testBaseMs+120000, nil, []string{"hr", "skin_temp_c"}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bucketed.Mode != "bucketed" || bucketed.BucketMs != 30000 || len(bucketed.Ts) != 5 {
+		t.Fatalf("bucketed series = mode=%s bucket=%d ts=%d", bucketed.Mode, bucketed.BucketMs, len(bucketed.Ts))
+	}
+	if len(bucketed.Raw) != 0 || bucketed.Buckets == nil {
+		t.Fatalf("bucketed payload raw=%v buckets=%v", bucketed.Raw, bucketed.Buckets)
+	}
+	hb := bucketed.Buckets["hr"]
+	if hb == nil || len(hb.Count) != 5 || len(hb.Min) != 5 || len(hb.Max) != 5 || len(hb.Mean) != 5 {
+		t.Fatalf("hr buckets = %+v", hb)
+	}
+	var totalCount int64
+	for _, c := range hb.Count {
+		totalCount += c
+	}
+	if totalCount != 121 || hb.Count[0] != 30 || hb.Count[4] != 1 {
+		t.Fatalf("hr bucket counts = %v (sum %d)", hb.Count, totalCount)
+	}
+	if bucketed.Stats["hr"].NonNullCount != 121 {
+		t.Fatalf("bucketed hr stats = %+v", bucketed.Stats["hr"])
+	}
+	if _, err := eng.RawSeries(ctx, 0, 1, nil, []string{"not_a_field"}, 0); err == nil {
+		t.Fatal("unknown field should be rejected")
+	}
+
+	// --- RawRR: beats mode ---
+	rrRes, err := eng.RawRR(ctx, testBaseMs, testBaseMs+9000, nil, 4000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rrRes.Mode != "beats" || len(rrRes.Ts) != 10 || len(rrRes.RRMs) != 10 || rrRes.Buckets != nil {
+		t.Fatalf("RawRR beats = mode=%s ts=%d rr=%d buckets=%v", rrRes.Mode, len(rrRes.Ts), len(rrRes.RRMs), rrRes.Buckets)
+	}
+	if got := toI64(t, rrRes.RRMs[0]); got != 800 {
+		t.Fatalf("first rr = %v", rrRes.RRMs[0])
+	}
+	wantMean, wantRmssd, wantSdnn, wantPnn := expectedRRMetrics()
+	stt := rrRes.Stats
+	if stt == nil || stt.Count != 10 || stt.MeanRrMs == nil || stt.RmssdMs == nil || stt.SdnnMs == nil ||
+		stt.Pnn50Pct == nil || stt.MinRrMs == nil || stt.MaxRrMs == nil {
+		t.Fatalf("RR stats = %+v", stt)
+	}
+	approx(t, "mean", *stt.MeanRrMs, wantMean, 1e-9)
+	approx(t, "rmssd", *stt.RmssdMs, wantRmssd, 1e-6)
+	approx(t, "sdnn", *stt.SdnnMs, wantSdnn, 1e-6)
+	approx(t, "pnn50", *stt.Pnn50Pct, wantPnn, 1e-6)
+	if *stt.MinRrMs != 200 || *stt.MaxRrMs != 2500 {
+		t.Fatalf("min/max rr = %v/%v", *stt.MinRrMs, *stt.MaxRrMs)
+	}
+	// The out-of-range artifacts (2500, 200) and the large jump are excluded
+	// from RMSSD/PNN50 by the SQL artifact filter.
+	if *stt.RmssdMs > 100 {
+		t.Fatalf("artifact-contaminated RMSSD = %v", *stt.RmssdMs)
+	}
+
+	// --- RawRR: bucketed mode ---
+	rrBuck, err := eng.RawRR(ctx, testBaseMs, testBaseMs+9000, nil, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rrBuck.Mode != "bucketed" || rrBuck.BucketMs != 5000 || len(rrBuck.Ts) != 2 || rrBuck.Buckets == nil {
+		t.Fatalf("RawRR bucketed = mode=%s bucket=%d ts=%d buckets=%v",
+			rrBuck.Mode, rrBuck.BucketMs, len(rrBuck.Ts), rrBuck.Buckets)
+	}
+	if len(rrBuck.Buckets.Count) != 2 || rrBuck.Buckets.Count[0] != 5 || rrBuck.Buckets.Count[1] != 5 {
+		t.Fatalf("RR bucket counts = %v", rrBuck.Buckets.Count)
+	}
+	if rrBuck.Buckets.P05[0] == nil || rrBuck.Buckets.P50[0] == nil || rrBuck.Buckets.P95[0] == nil {
+		t.Fatalf("RR bucket quantiles missing: %+v", rrBuck.Buckets)
+	}
+	b0, ok := rrBuck.Buckets.RMSSD[0].(float64)
+	if !ok {
+		t.Fatalf("bucket0 RMSSD = %T %v", rrBuck.Buckets.RMSSD[0], rrBuck.Buckets.RMSSD[0])
+	}
+	b1, ok := rrBuck.Buckets.RMSSD[1].(float64)
+	if !ok {
+		t.Fatalf("bucket1 RMSSD = %T %v", rrBuck.Buckets.RMSSD[1], rrBuck.Buckets.RMSSD[1])
+	}
+	approx(t, "bucket0 rmssd", b0, math.Sqrt((3600+1600)/2.0), 1e-6)
+	approx(t, "bucket1 rmssd", b1, math.Sqrt((12100+900)/2.0), 1e-6)
+	if rrBuck.Stats == nil || rrBuck.Stats.Count != 10 {
+		t.Fatalf("bucketed RR stats = %+v", rrBuck.Stats)
+	}
+
+	// Telemetry summary uses the same raw streams.
+	tel, err := eng.Telemetry(ctx)
+	if err != nil || !tel.Available || tel.MeanRmssdMs == nil || tel.SdnnMs == nil || tel.Pnn50Pct == nil {
+		t.Fatalf("Telemetry = %+v, %v", tel, err)
+	}
+	if tel.SpanHours != 120.0/3600.0 {
+		t.Fatalf("Telemetry span hours = %v", tel.SpanHours)
+	}
+	if tel.GoodSignalPct == nil || tel.MissingHrPct == nil || tel.SkinTempAvgC == nil {
+		t.Fatalf("Telemetry quality fields = %+v", tel)
+	}
+
+	// --- Empty engine behaviour ---
+	emptyEng, _, _ := openTestEngine(t)
+	emptyRanges, err := emptyEng.RawRanges(ctx, st)
+	if err != nil || emptyRanges.HasRaw || emptyRanges.Devices == nil || emptyRanges.AvailableDays == nil {
+		t.Fatalf("empty RawRanges = %+v, %v", emptyRanges, err)
+	}
+	if ok, err := emptyEng.HasOneHzOverlap(ctx, 0, 1); err != nil || ok {
+		t.Fatalf("empty HasOneHzOverlap = %v, %v", ok, err)
+	}
+	emptySeries, err := emptyEng.RawSeries(ctx, 0, 10, nil, nil, 0)
+	if err != nil || emptySeries.Mode != "raw" || emptySeries.Raw == nil || len(emptySeries.Stats) == 0 {
+		t.Fatalf("empty RawSeries = %+v, %v", emptySeries, err)
+	}
+	emptyRR, err := emptyEng.RawRR(ctx, 0, 10, nil, 0)
+	if err != nil || emptyRR.Mode != "beats" || emptyRR.RRMs == nil || emptyRR.Stats.Count != 0 {
+		t.Fatalf("empty RawRR = %+v, %v", emptyRR, err)
+	}
+	if emptyEng.ParquetBytes() != 0 {
+		t.Fatalf("empty ParquetBytes = %d", emptyEng.ParquetBytes())
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+func TestSQLWorkbenchQueriesSchemaPresetsExports(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := openTestEngine(t)
+	day := testBaseMs / 86400000
+	key := PartitionKey{DeviceID: "dev1", UTCDay: day, Date: "2026-01-05"}
+
+	// Populate meta tables.
+	days := []struct {
+		date     string
+		imported bool
+		source   string
+	}{{"2026-01-05", false, "band"}, {"2026-01-06", false, "band"}, {"2026-01-07", true, "whoop_export"}}
+	metrics := map[string][]float64{
+		"readiness": {70, 72, 68}, "rmssd": {60, 62, 55}, "rhr": {54, 53, 56},
+		"strain": {8, 9, 6}, "tst_min": {450, 460, 430}, "efficiency": {88, 90, 85},
+		"resp_rate": {14.2, 14.1, 14.8}, "spo2": {96.5, 96.8, 96.1}, "calories_total": {2200, 2300, 2100},
+		"rem_min": {90, 95, 80}, "deep_min": {80, 82, 70}, "light_min": {280, 283, 280},
+	}
+	for i, d := range days {
+		if err := st.UpsertDayResult(ctx, d.date, 141, `{"date":"`+d.date+`"}`, `{}`, 100, true, false, false,
+			d.imported, ptrF(metrics["rhr"][i]), ptrF(metrics["rmssd"][i]), ptrF(metrics["readiness"][i]),
+			d.source, "gen5"); err != nil {
+			t.Fatal(err)
+		}
+		for k, vals := range metrics {
+			if err := st.UpsertMetric(ctx, d.date, k, ptrF(vals[i])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.UpsertMetricVersion(ctx, d.date, ptrI(141), d.source, "gen5", "dev1", "ph"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	session1Start := testBaseMs/1000 + 12*3600
+	if err := st.UpsertSession(ctx, sessionModel("s1", session1Start, session1Start+1800, "run", 42.5, 11.5, 181.5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(ctx, sessionModel("s2", session1Start+86400, session1Start+86400+3600, "ride", 60.0, 9.0, 165.0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertBattery(ctx, "dev1", testBaseMs/1000+100, ptrF(85), ptrI(1), ptrI(1), nil, nil, "band"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertBattery(ctx, "dev1", testBaseMs/1000+160, ptrF(80), ptrI(1), ptrI(1), nil, nil, "band"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertBandEvent(ctx, "dev1", "aa", 1, "wake", testBaseMs/1000+20, `{"motion":1}`, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertBandEvent(ctx, "dev1", "ab", 2, "sleep", testBaseMs/1000+80, ``, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate raw Parquet so onehz / rr / one_min views are real.
+	if _, err := eng.WriteOneHzPartitions(ctx, map[PartitionKey][]OneHzRow{key: oneHzRowsForTest(60)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.WriteRRPartitions(ctx, map[PartitionKey][]RRRow{key: rrRowsForTest()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RefreshMeta(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid SELECTs across every workbench table.
+	queries := []struct {
+		name    string
+		sql     string
+		row     int
+		col     int
+		wantCnt int64
+	}{
+		{"day_results", `SELECT day_id, algo_version, imported FROM day_results ORDER BY day_id`, 3, 3, 0},
+		{"daily_metrics", `SELECT COUNT(*) AS n FROM daily_metrics`, 1, 1, 3},
+		{"sessions", `SELECT id, type, duration_min FROM sessions ORDER BY start_ts_ms`, 2, 3, 0},
+		{"metric_series", `SELECT COUNT(*) AS n FROM metric_series WHERE key='readiness'`, 1, 1, 3},
+		{"onehz", `SELECT COUNT(*) AS n FROM onehz`, 1, 1, 60},
+		{"one_min", `SELECT COUNT(*) AS n FROM one_min`, 1, 1, 1},
+		{"rr", `SELECT COUNT(*) AS n FROM rr`, 1, 1, 10},
+		{"band_battery", `SELECT COUNT(*) AS n FROM band_battery`, 1, 1, 2},
+		{"band_events", `SELECT COUNT(*) AS n FROM band_events`, 1, 1, 2},
+	}
+	for _, tc := range queries {
+		res, err := eng.Query(ctx, tc.sql, 100)
+		if err != nil {
+			t.Errorf("%s query failed: %v", tc.name, err)
+			continue
+		}
+		if res.RowCount != tc.row || len(res.Columns) != tc.col {
+			t.Errorf("%s result rows=%d cols=%d, want %d/%d", tc.name, res.RowCount, len(res.Columns), tc.row, tc.col)
+		}
+		if tc.wantCnt > 0 && toI64(t, res.Rows[0][0]) != tc.wantCnt {
+			t.Errorf("%s count = %v, want %d", tc.name, res.Rows[0][0], tc.wantCnt)
+		}
+	}
+
+	// Row cap and truncation flag.
+	trunc, err := eng.Query(ctx, `SELECT ts_ms, hr FROM onehz ORDER BY ts_ms`, 5)
+	if err != nil || len(trunc.Rows) != 5 || trunc.RowCount != 5 || !trunc.Truncated {
+		t.Fatalf("truncated query = %+v, %v", trunc, err)
+	}
+
+	// SQL guard bypass attempts are rejected before DuckDB executes them.
+	bypasses := []string{
+		`SELECT * FROM read_text('/proc/self/environ')`,
+		`SELECT * FROM read_csv('secrets.csv')`,
+		`SELECT * FROM read_parquet('/tmp/x.parquet')`,
+		`SELECT * FROM glob('/tmp/*')`,
+		`SELECT * FROM read_text('http://evil.example/x')`,
+		`SELECT * FROM duckdb_secrets()`,
+		`SELECT * FROM onehz WHERE 1=1 AND '/proc/self/environ' = 'x'`,
+		`DROP TABLE onehz`,
+	}
+	for _, q := range bypasses {
+		if _, err := eng.Query(ctx, q, 10); err == nil {
+			t.Errorf("Query(%q) was not rejected", q)
+		} else if !errors.Is(err, sqlguard.ErrRejected) {
+			t.Errorf("Query(%q) error = %v, want ErrRejected", q, err)
+		}
+		if err := eng.ExportCSV(ctx, q, &bytes.Buffer{}); err == nil {
+			t.Errorf("ExportCSV(%q) was not rejected", q)
+		}
+		if _, err := eng.ExportParquet(ctx, q); err == nil {
+			t.Errorf("ExportParquet(%q) was not rejected", q)
+		}
+	}
+
+	// Schema() and SchemaResponse() include all workbench objects, and every
+	// preset executes without SQL errors on the populated engine.
+	schema, err := eng.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(schema) != 9 {
+		t.Fatalf("Schema len = %d, want 9", len(schema))
+	}
+	byName := map[string]TableInfo{}
+	for _, ti := range schema {
+		byName[ti.Name] = ti
+		if len(ti.Columns) == 0 {
+			t.Errorf("table %s has no columns", ti.Name)
+		}
+	}
+	wantCounts := map[string]int64{
+		"onehz": 60, "rr": 10, "one_min": 1, "daily_metrics": 3, "day_results": 3,
+		"sessions": 2, "band_battery": 2, "band_events": 2,
+	}
+	for name, want := range wantCounts {
+		ti, ok := byName[name]
+		if !ok {
+			t.Errorf("Schema missing %s", name)
+			continue
+		}
+		if ti.RowCount != want {
+			t.Errorf("Schema %s rowCount = %d, want %d", name, ti.RowCount, want)
+		}
+	}
+	if byName["onehz"].Kind != "view" || byName["daily_metrics"].Kind != "table" {
+		t.Errorf("Schema kinds = onehz:%s daily:%s", byName["onehz"].Kind, byName["daily_metrics"].Kind)
+	}
+	resp, err := eng.SchemaResponse(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Tables) != 9 || len(resp.Presets) != 6 {
+		t.Fatalf("SchemaResponse tables=%d presets=%d", len(resp.Tables), len(resp.Presets))
+	}
+	if len(Presets()) != 6 {
+		t.Fatalf("Presets len = %d, want 6", len(Presets()))
+	}
+	for _, p := range resp.Presets {
+		if p.ID == "" || p.Title == "" || p.Description == "" || p.SQL == "" {
+			t.Errorf("incomplete preset %+v", p)
+		}
+		qres, err := eng.Query(ctx, p.SQL, 500)
+		if err != nil {
+			t.Errorf("preset %s (%s) failed: %v", p.ID, p.Title, err)
+			continue
+		}
+		if len(qres.Columns) == 0 {
+			t.Errorf("preset %s returned no columns", p.ID)
+		}
+	}
+
+	// CSV export is valid CSV with header and rows.
+	var csvBuf bytes.Buffer
+	if err := eng.ExportCSV(ctx, `SELECT date, readiness FROM daily_metrics ORDER BY date`, &csvBuf); err != nil {
+		t.Fatal(err)
+	}
+	records, err := csv.NewReader(&csvBuf).ReadAll()
+	if err != nil {
+		t.Fatalf("invalid CSV export: %v\n%s", err, csvBuf.String())
+	}
+	if len(records) != 4 || records[0][0] != "date" || records[0][1] != "readiness" {
+		t.Fatalf("CSV records = %v", records)
+	}
+	if records[1][0] != "2026-01-05" {
+		t.Fatalf("CSV first data row = %v", records[1])
+	}
+	v, err := strconv.ParseFloat(records[1][1], 64)
+	if err != nil || v != 70 {
+		t.Fatalf("CSV readiness = %q (%v)", records[1][1], err)
+	}
+
+	// Parquet export starts/ends with PAR1 and is readable by DuckDB.
+	pqPath, err := eng.ExportParquet(ctx, `SELECT date, readiness FROM daily_metrics ORDER BY date`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(pqPath)
+	pqBytes, err := os.ReadFile(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pqBytes) < 8 || string(pqBytes[:4]) != "PAR1" || string(pqBytes[len(pqBytes)-4:]) != "PAR1" {
+		t.Fatalf("parquet magic invalid: len=%d prefix=%q suffix=%q", len(pqBytes), pqBytes[:minInt(4, len(pqBytes))], pqBytes[maxInt(0, len(pqBytes)-4):])
+	}
+	var pqCount int
+	if err := eng.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM read_parquet(`+sqlString(pqPath)+`)`).Scan(&pqCount); err != nil {
+		t.Fatalf("reading exported parquet: %v", err)
+	}
+	if pqCount != 3 {
+		t.Fatalf("exported parquet rows = %d, want 3", pqCount)
+	}
+	if err := eng.ExportCSV(ctx, `SHOW TABLES`, &bytes.Buffer{}); err == nil {
+		t.Fatal("CSV export should reject non-SELECT statements")
+	}
+	if _, err := eng.ExportParquet(ctx, `DESCRIBE onehz`); err == nil {
+		t.Fatal("Parquet export should reject non-SELECT statements")
+	}
+}
+
+func sessionModel(id string, start, end int64, typ string, dur, strain, maxHR float64) model.Session {
+	return model.Session{ID: id, StartTs: start, EndTs: &end, Type: typ, Status: "recorded",
+		DurationMin: &dur, Strain: &strain, MaxHr: &maxHR, AvgHr: ptrF(140), Calories: ptrF(400),
+		Source: "band"}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

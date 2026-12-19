@@ -1,0 +1,25 @@
+# Local data & personal health exports (never commit!)
+data/
+*.db*
+*.osbk
+*.parquet
+
+# Secrets / local environment
+.env
+.env.*
+!.env.example
+
+# Web build artifacts & dependencies
+web/node_modules/
+web/dist/
+web/coverage/
+
+# Go build artifacts & test output
+backend/bin/
+backend/server
+*.out
+
+# OS / editor metadata
+.DS_Store
+.idea/
+.vscode/

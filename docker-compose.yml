@@ -1,0 +1,43 @@
+services:
+  openstrap-local:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: "${VERSION:-0.2.0}"
+    image: openstrap-local:latest
+    container_name: openstrap-local
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      ADDR: "${ADDR:-:8080}"
+      DATA_DIR: "/data"
+      STATIC_DIR: "/app/web/dist"
+      INBOX_POLL: "${INBOX_POLL:-15s}"
+      # Optional shared secret protecting /api/v1/* (health stays public).
+      # Leave blank for local-only use; set a long random value before Tailscale/LAN exposure.
+      AUTH_TOKEN: "${AUTH_TOKEN:-}"
+      # Optional comma-separated CORS allowlist (e.g. "https://openstrap.tailnet.ts.net").
+      # Leave blank for local single-origin use.
+      CORS_ORIGINS: "${CORS_ORIGINS:-}"
+      # Optional BYOK AI Analyst settings (leave blank to run 100% offline/deterministic)
+      AI_PROVIDER: "${AI_PROVIDER:-}"
+      AI_BASE_URL: "${AI_BASE_URL:-}"
+      AI_MODEL: "${AI_MODEL:-}"
+      AI_API_KEY: "${AI_API_KEY:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "PORT=$${ADDR##*:}; curl -fsS http://127.0.0.1:$${PORT:-8080}/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
