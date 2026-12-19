@@ -4,6 +4,30 @@
 
 OpenStrap Local ingests your Edge database snapshots into compact Parquet telemetry and a local metadata store, then serves a fast dark-mode explorer from your own home server. It runs 100% locally: no cloud account, no telemetry, no external runtime assets, and no AI calls unless you explicitly configure a BYOK provider.
 
+![OpenStrap Local — Command Center Overview](docs/screenshots/overview.png)
+*Command Center overview showing readiness gauge, 28-day baselines & deltas, sleep/workout/band cards, and 30-day trajectory with provenance seam (synthetic demo data).*
+
+---
+
+## Screenshots
+
+> All screenshots below use 100% synthetic demo data — click any image to view full resolution.
+
+| Multi-Year Trends & Provenance Seams | Day Detail Drawer & Sleep Hypnogram |
+| :---: | :---: |
+| ![Multi-Year Trends with Provenance Seams](docs/screenshots/trends.png) | ![Day Detail Drawer with Sleep Architecture and Intraday HR](docs/screenshots/day-detail.png) |
+| *Daily trajectories, 7d/28d moving averages, distribution stats, and explicit `whoop_export` → `Native Gen5` seam markers.* | *Slide-over inspector with daily scalars, stage swimlane hypnogram, and intraday heart-rate curves.* |
+
+| 1 Hz & Beat-to-Beat RR Telemetry Lab | Sleep Architecture & Workout Impact |
+| :---: | :---: |
+| ![Raw 1 Hz and RR Telemetry Explorer](docs/screenshots/raw-telemetry.png) | ![Sleep Architecture and Workout Recovery Impact](docs/screenshots/sleep-workouts.png) |
+| *Day picker, drag-to-zoom 1 Hz HR & sensor streams, beat-to-beat RR/RMSSD envelopes, battery history, and firmware events.* | *Synchronized window KPIs, stacked nightly REM/Deep/Light bars, efficiency trend, and per-workout next-day recovery impact.* |
+
+| Deterministic Insights Studio (Zero AI) | Sandboxed Read-Only SQL Workbench |
+| :---: | :---: |
+| ![Deterministic Insights Studio](docs/screenshots/insights.png) | ![Sandboxed Read-Only DuckDB SQL Workbench](docs/screenshots/sql-workbench.png) |
+| *100% local statistical insights: anomaly radar, ACWR training load, sleep debt/consistency, correlations, and optional BYOK AI Analyst.* | *Schema browser over Parquet & metadata views, curated presets, query history, and one-click CSV / Parquet export.* |
+
 ---
 
 ## Overview & Key Features
