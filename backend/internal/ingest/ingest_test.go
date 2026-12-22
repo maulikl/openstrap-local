@@ -583,6 +583,92 @@ func TestIngestFailurePersistsRecordUploadError(t *testing.T) {
 	}
 }
 
+func TestIngestUploadDiffComputationAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	env := newIngestEnv(t)
+	exportPath := filepath.Join(t.TempDir(), "export.db")
+	createSyntheticExportDB(t, exportPath, syntheticOpts{})
+
+	run1, err := env.ing.IngestFile(ctx, exportPath, "export.db", false)
+	if err != nil {
+		t.Fatalf("first ingest: %v", err)
+	}
+	if run1.Diff == nil {
+		t.Fatal("first ingest returned no diff")
+	}
+	d1 := run1.Diff
+	if d1.PreviousSnapshotID != "" || d1.NewDays != 2 || d1.UpdatedDays != 0 ||
+		d1.NewDaysMin != "2026-01-05" || d1.NewDaysMax != "2026-01-06" ||
+		d1.NewSessions != 1 || d1.NewOneHzRows != 94 || d1.NewRRRows != 32 ||
+		d1.TotalDaysAfter != 2 || d1.TotalSessionsAfter != 1 {
+		t.Fatalf("first diff = %+v", d1)
+	}
+	if d1.NewSeams == nil || len(d1.NewSeams) != 1 || d1.NewSeams[0] != "2026-01-06" {
+		t.Fatalf("first diff newSeams = %#v", d1.NewSeams)
+	}
+	snap1ID := env.store.LatestSnapshotID(ctx)
+	if snap1ID == "" {
+		t.Fatal("missing latest snapshot id")
+	}
+
+	uploads, err := env.store.ListUploads(ctx, 10)
+	if err != nil || len(uploads) != 1 || uploads[0].Diff == nil {
+		t.Fatalf("uploads after first ingest = %+v, %v", uploads, err)
+	}
+	if got := uploads[0].Diff; got.NewDays != 2 || got.NewOneHzRows != 94 || got.NewRRRows != 32 ||
+		got.NewSeams == nil || len(got.NewSeams) != 1 {
+		t.Fatalf("persisted diff = %+v", got)
+	}
+	latest, err := env.store.LatestUploadWithDiff(ctx)
+	if err != nil || latest == nil || latest.UploadID != run1.UploadID || latest.Diff == nil {
+		t.Fatalf("LatestUploadWithDiff = %+v, %v", latest, err)
+	}
+
+	// Forced re-ingest of the same snapshot: no new days/sessions/rows/seams.
+	forced, err := env.ing.IngestFile(ctx, exportPath, "export.db", true)
+	if err != nil {
+		t.Fatalf("forced ingest: %v", err)
+	}
+	if forced.Diff == nil {
+		t.Fatal("forced ingest returned no diff")
+	}
+	df := forced.Diff
+	if df.PreviousSnapshotID != snap1ID || df.NewDays != 0 || df.UpdatedDays != 2 ||
+		df.NewDaysMin != "" || df.NewDaysMax != "" || df.NewSessions != 0 ||
+		df.NewOneHzRows != 0 || df.NewRRRows != 0 || df.TotalDaysAfter != 2 || df.TotalSessionsAfter != 1 {
+		t.Fatalf("forced diff = %+v", df)
+	}
+	if df.NewSeams == nil || len(df.NewSeams) != 0 {
+		t.Fatalf("forced diff newSeams = %#v, want empty non-nil", df.NewSeams)
+	}
+
+	// A second distinct snapshot two days later adds new days and raw rows.
+	export2 := filepath.Join(t.TempDir(), "export2.db")
+	createSyntheticExportDB(t, export2, syntheticOpts{BaseTsMs: syntheticBaseMs + 2*86400000})
+	run2, err := env.ing.IngestFile(ctx, export2, "export2.db", false)
+	if err != nil {
+		t.Fatalf("second ingest: %v", err)
+	}
+	if run2.Diff == nil {
+		t.Fatal("second ingest returned no diff")
+	}
+	d2 := run2.Diff
+	if d2.PreviousSnapshotID != snap1ID || d2.NewDays != 2 || d2.UpdatedDays != 0 ||
+		d2.NewDaysMin != "2026-01-07" || d2.NewDaysMax != "2026-01-08" ||
+		d2.NewSessions != 0 || d2.NewOneHzRows != 94 || d2.NewRRRows != 32 ||
+		d2.TotalDaysAfter != 4 || d2.TotalSessionsAfter != 1 {
+		t.Fatalf("second diff = %+v", d2)
+	}
+	if len(d2.NewSeams) != 2 || d2.NewSeams[0] != "2026-01-07" || d2.NewSeams[1] != "2026-01-08" {
+		t.Fatalf("second diff newSeams = %#v", d2.NewSeams)
+	}
+	latest, err = env.store.LatestUploadWithDiff(ctx)
+	if err != nil || latest == nil || latest.UploadID != run2.UploadID || latest.Diff == nil ||
+		latest.Diff.NewDays != 2 || latest.Diff.TotalDaysAfter != 4 {
+		t.Fatalf("latest upload diff after second ingest = %+v, %v", latest, err)
+	}
+}
+
 func TestWatcherSettleAndArchive(t *testing.T) {
 	ctx := context.Background()
 	env := newIngestEnv(t)

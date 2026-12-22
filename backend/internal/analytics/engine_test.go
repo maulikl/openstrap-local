@@ -580,8 +580,8 @@ func TestSQLWorkbenchQueriesSchemaPresetsExports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(schema) != 9 {
-		t.Fatalf("Schema len = %d, want 9", len(schema))
+	if len(schema) != 10 {
+		t.Fatalf("Schema len = %d, want 10", len(schema))
 	}
 	byName := map[string]TableInfo{}
 	for _, ti := range schema {
@@ -592,7 +592,7 @@ func TestSQLWorkbenchQueriesSchemaPresetsExports(t *testing.T) {
 	}
 	wantCounts := map[string]int64{
 		"onehz": 60, "rr": 10, "one_min": 1, "daily_metrics": 3, "day_results": 3,
-		"sessions": 2, "band_battery": 2, "band_events": 2,
+		"sessions": 2, "band_battery": 2, "band_events": 2, "domain_rows": 0,
 	}
 	for name, want := range wantCounts {
 		ti, ok := byName[name]
@@ -611,11 +611,11 @@ func TestSQLWorkbenchQueriesSchemaPresetsExports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resp.Tables) != 9 || len(resp.Presets) != 6 {
+	if len(resp.Tables) != 10 || len(resp.Presets) != 10 {
 		t.Fatalf("SchemaResponse tables=%d presets=%d", len(resp.Tables), len(resp.Presets))
 	}
-	if len(Presets()) != 6 {
-		t.Fatalf("Presets len = %d, want 6", len(Presets()))
+	if len(Presets()) != 10 {
+		t.Fatalf("Presets len = %d, want 10", len(Presets()))
 	}
 	for _, p := range resp.Presets {
 		if p.ID == "" || p.Title == "" || p.Description == "" || p.SQL == "" {
@@ -1074,7 +1074,7 @@ func TestRefreshMetaLargeBudgetAndParquetStageCleanup(t *testing.T) {
 		"onehz": 150, "rr": 21, "one_min": 4,
 		"daily_metrics": numDays, "day_results": numDays, "sessions": numSessions,
 		"band_battery": numBattery, "band_events": numEvents,
-		"metric_series": numDays * metricsPerDay,
+		"metric_series": numDays * metricsPerDay, "domain_rows": 0,
 	}
 	if len(schema) != len(wantCounts) {
 		t.Fatalf("Schema len = %d, want %d", len(schema), len(wantCounts))
@@ -1088,6 +1088,168 @@ func TestRefreshMetaLargeBudgetAndParquetStageCleanup(t *testing.T) {
 		}
 	}
 	assertNoStageOrMerged()
+}
+
+func TestRefreshMetaLongitudinalColumnsDomainRowsAndPresets(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := openTestEngine(t)
+
+	if err := st.UpsertBaseline(ctx, "tz_travel_guard", `{"offset_min":-300}`, 1); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"sleep":{"window":{"value":{"onset_ms":21600000,"offset_ms":50400000}}}}`
+	if err := st.UpsertDayResult(ctx, "2026-01-05", 141, payload, `{}`, 100, true, false, false, false,
+		ptrF(52), ptrF(60), ptrF(78), "band", "gen5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertDayResult(ctx, "2026-01-06", 141, `{}`, `{}`, 200, true, false, false, true,
+		nil, nil, nil, "whoop_export", "gen4"); err != nil {
+		t.Fatal(err)
+	}
+	metrics := map[string]float64{
+		"rmssd": 60, "ln_rmssd": 4.1,
+		"hrv_cv": 5.5, "prsa_dc": 12.5, "dip_pct": 10.2, "brv_cv": 2.2, "skin_temp_z": 0.5,
+		"trimp": 45.5, "steps": 9000, "active_min": 65, "awakenings": 2, "worn_min": 1420,
+	}
+	for k, v := range metrics {
+		if err := st.UpsertMetric(ctx, "2026-01-05", k, ptrF(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessStart := testBaseMs/1000 + 12*3600
+	if err := st.UpsertSession(ctx, model.Session{
+		ID: "sess-full", StartTs: sessStart, EndTs: ptrI(sessStart + 1800), Type: "run", Status: "recorded",
+		DurationMin: ptrF(30), Strain: ptrF(10), Calories: ptrF(400), MaxHr: ptrF(180), AvgHr: ptrF(140),
+		Source: "band", DeviceFamily: "gen5", ZoneMinJSON: `{"z1":10.5,"z2":4.5}`,
+		Steps: ptrI(6000), CadenceSpm: ptrI(172), HRR: ptrF(24.5), VO2MaxEstimate: ptrF(52), RPE: ptrF(8),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(ctx, model.Session{
+		ID: "sess-null", StartTs: sessStart + 3600, Type: "walk", Status: "recorded", Source: "band",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertDomainRow(ctx, "journal", "j1", "snap-1", `{"text":"hi"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertDomainRow(ctx, "food_entry", "f1", "snap-1", `{"kcal":100}`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng.RefreshMeta(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	// A second refresh replaces the existing target tables cleanly.
+	if err := eng.RefreshMeta(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.Query(ctx, `SELECT ln_rmssd, hrv_cv, prsa_dc, dip_pct, brv_cv, skin_temp_z,
+		trimp, steps, active_min, awakenings, worn_min,
+		sleep_onset_sec, sleep_offset_sec, midsleep_sec
+		FROM daily_metrics WHERE date='2026-01-05'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RowCount != 1 {
+		t.Fatalf("daily_metrics rowCount = %d", res.RowCount)
+	}
+	wantFloats := []float64{4.1, 5.5, 12.5, 10.2, 2.2, 0.5, 45.5, 9000, 65, 2, 1420, 3600, 32400, 18000}
+	for i, want := range wantFloats {
+		v, ok := res.Rows[0][i].(float64)
+		if !ok {
+			t.Fatalf("daily_metrics col %d = %#v, want float64 %v", i, res.Rows[0][i], want)
+		}
+		approx(t, fmt.Sprintf("daily_metrics col %d", i), v, want, 1e-6)
+	}
+	res, err = eng.Query(ctx, `SELECT ln_rmssd, hrv_cv, trimp, steps, midsleep_sec
+		FROM daily_metrics WHERE date='2026-01-06'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range res.Rows[0] {
+		if v != nil {
+			t.Fatalf("daily_metrics day2 NULL col %d = %#v", i, v)
+		}
+	}
+
+	res, err = eng.Query(ctx, `SELECT zone_min_json, steps, cadence_spm, hrr_bpm, vo2max_estimate, rpe, device_family
+		FROM sessions WHERE id='sess-full'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rows[0][0] != `{"z1":10.5,"z2":4.5}` || toI64(t, res.Rows[0][1]) != 6000 ||
+		toI64(t, res.Rows[0][2]) != 172 || res.Rows[0][6] != "gen5" {
+		t.Fatalf("sessions extended row = %#v", res.Rows[0])
+	}
+	approx(t, "session hrr", res.Rows[0][3].(float64), 24.5, 1e-6)
+	approx(t, "session vo2max", res.Rows[0][4].(float64), 52, 1e-6)
+	approx(t, "session rpe", res.Rows[0][5].(float64), 8, 1e-6)
+	res, err = eng.Query(ctx, `SELECT steps, cadence_spm, hrr_bpm, vo2max_estimate, rpe, device_family
+		FROM sessions WHERE id='sess-null'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range res.Rows[0] {
+		if v != nil {
+			t.Fatalf("sessions NULL col %d = %#v", i, v)
+		}
+	}
+
+	res, err = eng.Query(ctx, `SELECT table_name, row_key, snapshot_id, payload_json
+		FROM domain_rows ORDER BY table_name`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RowCount != 2 || res.Rows[0][0] != "food_entry" || res.Rows[0][1] != "f1" ||
+		res.Rows[0][2] != "snap-1" || res.Rows[0][3] != `{"kcal":100}` ||
+		res.Rows[1][0] != "journal" || res.Rows[1][1] != "j1" || res.Rows[1][3] != `{"text":"hi"}` {
+		t.Fatalf("domain_rows mirror = %#v", res.Rows)
+	}
+
+	schema, err := eng.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDomain := false
+	for _, ti := range schema {
+		if ti.Name == "domain_rows" {
+			foundDomain = true
+			if ti.Kind != "table" || ti.RowCount != 2 || len(ti.Columns) != 4 {
+				t.Fatalf("domain_rows schema = %+v", ti)
+			}
+		}
+	}
+	if !foundDomain {
+		t.Fatal("Schema missing domain_rows")
+	}
+
+	ids := map[string]string{}
+	for _, p := range Presets() {
+		ids[p.ID] = p.Title
+	}
+	wantTitles := map[string]string{
+		"monthly_cohorts":      "Monthly cohorts (HRV, RHR, sleep, strain)",
+		"sleep_regularity":     "Bedtime, midsleep & weekend shift",
+		"provenance_regimes":   "Compare provenance regimes (WHOOP vs native)",
+		"weekly_training_load": "Weekly training volume & strain progression",
+	}
+	for id, title := range wantTitles {
+		if got, ok := ids[id]; !ok || got != title {
+			t.Fatalf("preset %s = %q (present=%v), want %q", id, got, ok, title)
+		}
+	}
+	for _, p := range Presets() {
+		qres, err := eng.Query(ctx, p.SQL, 500)
+		if err != nil {
+			t.Errorf("preset %s (%s) failed: %v", p.ID, p.Title, err)
+			continue
+		}
+		if len(qres.Columns) == 0 {
+			t.Errorf("preset %s returned no columns", p.ID)
+		}
+	}
 }
 
 func sessionModel(id string, start, end int64, typ string, dur, strain, maxHR float64) model.Session {

@@ -4,10 +4,39 @@
 // invariant the whole product is built on.
 package model
 
+import "encoding/json"
+
 // CanonicalMetrics is the metric set exposed in DaySummary.metrics and in the
 // overview baselines/deltas. Order is the API presentation order.
 var CanonicalMetrics = []string{
 	"readiness", "rmssd", "rhr", "strain", "tst_min", "efficiency", "resp_rate", "spo2", "calories_total",
+}
+
+// ExtendedMetrics is the full longitudinal metric set (canonical plus extended
+// keys) available in metric_series, DayPoint.Metrics and the DuckDB
+// daily_metrics mirror without changing the canonical API shape.
+var ExtendedMetrics = []string{
+	"readiness", "rmssd", "ln_rmssd", "hrv_cv", "sdnn", "prsa_dc", "rhr", "dip_pct",
+	"strain", "trimp", "tst_min", "efficiency", "rem_min", "deep_min", "light_min",
+	"resp_rate", "brv_cv", "spo2", "skin_temp_z", "skin_temp_adc", "calories_total",
+	"stress", "sleep_need_min", "sleep_onset_sec", "sleep_offset_sec", "midsleep_sec",
+	"steps", "active_min", "awakenings", "worn_min",
+}
+
+// AllTrendMetrics is the full allow-list for /trends?metrics=... queries.
+var AllTrendMetrics = append([]string{}, ExtendedMetrics...)
+
+var trendMetricSet = func() map[string]bool {
+	m := make(map[string]bool, len(AllTrendMetrics))
+	for _, k := range AllTrendMetrics {
+		m[k] = true
+	}
+	return m
+}()
+
+// IsAllowedTrendMetric reports whether key may be requested in /trends.
+func IsAllowedTrendMetric(key string) bool {
+	return trendMetricSet[key]
 }
 
 // DayMetrics is the metrics object on a DaySummary. Missing values are null.
@@ -48,6 +77,7 @@ type DayPoint struct {
 	Partial      bool
 	Skipped      bool
 	Metrics      map[string]*float64
+	TzOffsetMin  int
 }
 
 // Get returns a metric value, or nil.
@@ -91,18 +121,25 @@ func (d DayPoint) ToSummary() DaySummary {
 // SessionRow is the API shape of a workout. DB start_ts/end_ts are Unix
 // seconds; the API exposes milliseconds.
 type SessionRow struct {
-	ID          string   `json:"id"`
-	Date        string   `json:"date"`
-	StartTsMs   int64    `json:"startTsMs"`
-	EndTsMs     *int64   `json:"endTsMs"`
-	Type        string   `json:"type"`
-	Status      string   `json:"status"`
-	DurationMin *float64 `json:"durationMin"`
-	Strain      *float64 `json:"strain"`
-	Calories    *float64 `json:"calories"`
-	MaxHr       *float64 `json:"maxHr"`
-	AvgHr       *float64 `json:"avgHr"`
-	Source      string   `json:"source"`
+	ID             string             `json:"id"`
+	Date           string             `json:"date"`
+	StartTsMs      int64              `json:"startTsMs"`
+	EndTsMs        *int64             `json:"endTsMs"`
+	Type           string             `json:"type"`
+	Status         string             `json:"status"`
+	DurationMin    *float64           `json:"durationMin"`
+	Strain         *float64           `json:"strain"`
+	Calories       *float64           `json:"calories"`
+	MaxHr          *float64           `json:"maxHr"`
+	AvgHr          *float64           `json:"avgHr"`
+	Source         string             `json:"source"`
+	ZoneMin        map[string]float64 `json:"zoneMin"`
+	Steps          *int64             `json:"steps"`
+	CadenceSpm     *int64             `json:"cadenceSpm"`
+	HRRBpm         *float64           `json:"hrrBpm"`
+	VO2MaxEstimate *float64           `json:"vo2maxEstimate"`
+	RPE            *float64           `json:"rpe"`
+	DeviceFamily   string             `json:"deviceFamily"`
 }
 
 // Session is the internal session row with both raw seconds and derived data.
@@ -121,6 +158,7 @@ type Session struct {
 	DeviceFamily   string
 	ZoneMinJSON    string
 	Steps          *int64
+	CadenceSpm     *int64
 	HRR            *float64
 	Private        bool
 	EndFabricated  bool
@@ -153,6 +191,22 @@ type UploadStats struct {
 	DurationMs            int64 `json:"durationMs"`
 }
 
+// UploadDiff describes what an upload changed relative to the pre-ingest
+// snapshot state.
+type UploadDiff struct {
+	PreviousSnapshotID string   `json:"previousSnapshotId,omitempty"`
+	NewDays            int      `json:"newDays"`
+	UpdatedDays        int      `json:"updatedDays"`
+	NewDaysMin         string   `json:"newDaysMin,omitempty"`
+	NewDaysMax         string   `json:"newDaysMax,omitempty"`
+	NewSessions        int      `json:"newSessions"`
+	NewOneHzRows       int64    `json:"newOneHzRows"`
+	NewRRRows          int64    `json:"newRRRows"`
+	NewSeams           []string `json:"newSeams"`
+	TotalDaysAfter     int      `json:"totalDaysAfter"`
+	TotalSessionsAfter int      `json:"totalSessionsAfter"`
+}
+
 // UploadRun is one POST/GET upload entry.
 type UploadRun struct {
 	UploadID      string      `json:"uploadId"`
@@ -164,6 +218,7 @@ type UploadRun struct {
 	SchemaVersion int64       `json:"schemaVersion"`
 	Duplicate     bool        `json:"duplicate"`
 	Stats         UploadStats `json:"stats"`
+	Diff          *UploadDiff `json:"diff,omitempty"`
 	CreatedAt     string      `json:"createdAt"`
 	Error         string      `json:"error,omitempty"`
 }
@@ -244,4 +299,39 @@ type AIReport struct {
 	Tokens      int    `json:"tokens"`
 	LatencyMs   int64  `json:"latencyMs"`
 	Error       string `json:"error,omitempty"`
+	Question    string `json:"question,omitempty"`
+	SnapshotID  string `json:"snapshotId,omitempty"`
+}
+
+// Annotation is a dated longitudinal note: milestones, travel, illness,
+// training blocks, N-of-1 experiments and free-form notes.
+type Annotation struct {
+	ID        string   `json:"id"`
+	Date      string   `json:"date"`              // YYYY-MM-DD start date
+	EndDate   string   `json:"endDate,omitempty"` // optional YYYY-MM-DD end date for ranges/experiments
+	Category  string   `json:"category"`          // experiment | milestone | travel | illness | training | note
+	Title     string   `json:"title"`
+	Notes     string   `json:"notes"`
+	Tags      []string `json:"tags"`
+	CreatedAt string   `json:"createdAt"`
+	UpdatedAt string   `json:"updatedAt"`
+}
+
+// SavedQuery is a user-saved Workbench SQL query.
+type SavedQuery struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	SQL         string `json:"sql"`
+	CreatedAt   string `json:"createdAt"`
+	UpdatedAt   string `json:"updatedAt"`
+}
+
+// DomainRow is one optional domain-table row mirrored from an imported
+// snapshot (journal, food, labs, etc.).
+type DomainRow struct {
+	TableName  string          `json:"tableName"`
+	RowKey     string          `json:"rowKey"`
+	SnapshotID string          `json:"snapshotId"`
+	Payload    json.RawMessage `json:"payload"`
 }

@@ -1,8 +1,20 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  analyzeAi,
+  analyzeAI,
+  createAnnotation,
+  createSavedQuery,
   deleteAiConfig,
   deleteAiReport,
+  deleteAnnotation,
+  deleteSavedQuery,
+  fetchAIDossier,
+  fetchAnnotations,
+  fetchAnnotationImpact,
+  fetchCohorts,
+  fetchDomain,
+  fetchSavedQueries,
+  fetchScatter,
+  fetchTrends,
   getAiConfig,
   getAiReports,
   getDay,
@@ -17,19 +29,44 @@ import {
   getSessions,
   getSqlSchema,
   getStatus,
-  getTrends,
   getUploads,
   putAiConfig,
   scanInbox,
   testAi,
+  updateAnnotation,
+  type AIDossierArgs,
+  type AnnotationsArgs,
+  type DomainArgs,
+  type ScatterArgs,
 } from './api';
-import type { AiConfigInput, AiReport, AiTestInput, SessionRow } from './types';
+import type {
+  AiConfigInput,
+  AiReport,
+  AiTestInput,
+  AnalyzeAIRequest,
+  AnnotationInput,
+  SavedQueryInput,
+  SessionRow,
+} from './types';
 
 export const qk = {
   health: ['health'] as const,
   status: ['status'] as const,
   overview: ['overview'] as const,
-  trends: (from: string, to: string) => ['trends', from, to] as const,
+  trends: (
+    from: string,
+    to: string,
+    bucket = 'day',
+    compare = 'prev',
+    metrics = '',
+  ) => ['trends', from, to, bucket, compare, metrics] as const,
+  scatter: (x: string, y: string, lag: number, from: string, to: string, regime: string) =>
+    ['trends', 'scatter', x, y, lag, from, to, regime] as const,
+  cohorts: (granularity: string, from: string, to: string) =>
+    ['cohorts', granularity, from, to] as const,
+  annotations: (from: string, to: string, category: string) =>
+    ['annotations', from, to, category] as const,
+  annotationImpact: (id: string) => ['annotations', 'impact', id] as const,
   day: (date: string) => ['day', date] as const,
   rawRanges: ['raw', 'ranges'] as const,
   rawSeries: (from: number, to: number, px: number, device: string) => ['raw', 'series', from, to, px, device] as const,
@@ -41,7 +78,11 @@ export const qk = {
   insights: (window: string) => ['insights', window] as const,
   aiConfig: ['ai', 'config'] as const,
   aiReports: ['ai', 'reports'] as const,
+  aiDossier: (preset: string, window: string, question: string) =>
+    ['ai', 'dossier', preset, window, question] as const,
   sqlSchema: ['sql', 'schema'] as const,
+  savedQueries: ['sql', 'saved'] as const,
+  domain: (table: string, limit: number) => ['domain', table, limit] as const,
   uploads: ['uploads'] as const,
 };
 
@@ -57,13 +98,103 @@ export function useOverview() {
   return useQuery({ queryKey: qk.overview, queryFn: getOverview, staleTime: 15_000 });
 }
 
-export function useTrends(from: string | null, to: string | null, metrics: string[]) {
+export function useTrends(
+  from: string | null,
+  to: string | null,
+  metrics: string[],
+  opts?: { bucket?: 'day' | 'week' | 'month'; compare?: 'prev' | 'yoy' },
+) {
+  const bucket = opts?.bucket ?? 'day';
+  const compare = opts?.compare ?? 'prev';
+  const metricKey = metrics.join(',');
   return useQuery({
-    queryKey: qk.trends(from ?? '', to ?? ''),
-    queryFn: () => getTrends(from!, to!, metrics),
+    queryKey: qk.trends(from ?? '', to ?? '', bucket, compare, metricKey),
+    queryFn: () => fetchTrends({ from, to, metrics, bucket, compare }),
     enabled: Boolean(from && to),
     staleTime: 30_000,
     placeholderData: keepPreviousData,
+  });
+}
+
+export function useScatter(args: ScatterArgs | null) {
+  return useQuery({
+    queryKey: qk.scatter(
+      args?.x ?? '',
+      args?.y ?? '',
+      args?.lag ?? 0,
+      args?.from ?? '',
+      args?.to ?? '',
+      args?.regime ?? 'all',
+    ),
+    queryFn: () => fetchScatter(args!),
+    enabled: Boolean(args && args.x && args.y),
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useCohorts(
+  granularity: 'week' | 'month' = 'month',
+  from?: string | null,
+  to?: string | null,
+) {
+  return useQuery({
+    queryKey: qk.cohorts(granularity, from ?? '', to ?? ''),
+    queryFn: () => fetchCohorts({ granularity, from, to }),
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useAnnotations(args: AnnotationsArgs = {}) {
+  return useQuery({
+    queryKey: qk.annotations(args.from ?? '', args.to ?? '', args.category ?? ''),
+    queryFn: () => fetchAnnotations(args),
+    staleTime: 30_000,
+  });
+}
+
+export function useCreateAnnotation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: AnnotationInput) => createAnnotation(input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['annotations'] });
+      void qc.invalidateQueries({ queryKey: ['insights'] });
+      void qc.invalidateQueries({ queryKey: ['overview'] });
+    },
+  });
+}
+
+export function useUpdateAnnotation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { id: string; input: Partial<AnnotationInput> }) =>
+      updateAnnotation(vars.id, vars.input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['annotations'] });
+      void qc.invalidateQueries({ queryKey: ['insights'] });
+    },
+  });
+}
+
+export function useDeleteAnnotation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => deleteAnnotation(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['annotations'] });
+      void qc.invalidateQueries({ queryKey: ['insights'] });
+    },
+  });
+}
+
+export function useAnnotationImpact(id: string | null) {
+  return useQuery({
+    queryKey: qk.annotationImpact(id ?? ''),
+    queryFn: () => fetchAnnotationImpact(id!),
+    enabled: Boolean(id),
+    staleTime: 30_000,
   });
 }
 
@@ -160,6 +291,9 @@ export function useInsights(window: string) {
   });
 }
 
+/** Longitudinal alias for the deterministic insights query. */
+export const useDeterministicInsights = useInsights;
+
 export function useAiConfig() {
   return useQuery({ queryKey: qk.aiConfig, queryFn: getAiConfig, staleTime: 10_000, retry: 1 });
 }
@@ -168,8 +302,54 @@ export function useAiReports() {
   return useQuery({ queryKey: qk.aiReports, queryFn: getAiReports, staleTime: 10_000 });
 }
 
+export function useAiDossier(args: AIDossierArgs | null) {
+  return useQuery({
+    queryKey: qk.aiDossier(
+      args?.preset ?? '',
+      String(args?.window ?? ''),
+      args?.question ?? '',
+    ),
+    queryFn: () => fetchAIDossier(args!),
+    enabled: Boolean(args),
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+  });
+}
+
 export function useSqlSchema() {
   return useQuery({ queryKey: qk.sqlSchema, queryFn: getSqlSchema, staleTime: 60_000 });
+}
+
+export function useSavedQueries() {
+  return useQuery({ queryKey: qk.savedQueries, queryFn: fetchSavedQueries, staleTime: 30_000 });
+}
+
+export function useCreateSavedQuery() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: SavedQueryInput) => createSavedQuery(input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.savedQueries });
+    },
+  });
+}
+
+export function useDeleteSavedQuery() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => deleteSavedQuery(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.savedQueries });
+    },
+  });
+}
+
+export function useDomain(args: DomainArgs = {}) {
+  return useQuery({
+    queryKey: qk.domain(args.table ?? '', args.limit ?? 100),
+    queryFn: () => fetchDomain(args),
+    staleTime: 30_000,
+  });
 }
 
 export function useUploads() {
@@ -208,7 +388,7 @@ export function useTestAi() {
 export function useAnalyzeAi() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (args: { preset: string; windowDays: number; question?: string }) => analyzeAi(args),
+    mutationFn: (args: AnalyzeAIRequest) => analyzeAI(args),
     onSuccess: (report) => {
       qc.setQueryData<{ reports: AiReport[] }>(qk.aiReports, (prev) => {
         const existing = prev?.reports ?? [];

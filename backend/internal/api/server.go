@@ -60,6 +60,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/v1/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/v1/trends", s.handleTrends)
+	mux.HandleFunc("GET /api/v1/trends/scatter", s.handleTrendsScatter)
+	mux.HandleFunc("GET /api/v1/cohorts", s.handleCohorts)
 	mux.HandleFunc("GET /api/v1/days/{date}", s.handleDay)
 
 	mux.HandleFunc("GET /api/v1/raw/ranges", s.handleRawRanges)
@@ -78,10 +80,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/ai/analyze", s.handleAIAnalyze)
 	mux.HandleFunc("GET /api/v1/ai/reports", s.handleAIReports)
 	mux.HandleFunc("DELETE /api/v1/ai/reports/{id}", s.handleAIReportDelete)
+	mux.HandleFunc("GET /api/v1/ai/dossier", s.handleAIDossier)
+
+	mux.HandleFunc("GET /api/v1/annotations", s.handleAnnotations)
+	mux.HandleFunc("POST /api/v1/annotations", s.handleAnnotationCreate)
+	mux.HandleFunc("PUT /api/v1/annotations/{id}", s.handleAnnotationUpdate)
+	mux.HandleFunc("DELETE /api/v1/annotations/{id}", s.handleAnnotationDelete)
+	mux.HandleFunc("GET /api/v1/annotations/{id}/impact", s.handleAnnotationImpact)
 
 	mux.HandleFunc("GET /api/v1/sql/schema", s.handleSQLSchema)
 	mux.HandleFunc("POST /api/v1/sql/query", s.handleSQLQuery)
 	mux.HandleFunc("POST /api/v1/sql/export", s.handleSQLExport)
+	mux.HandleFunc("GET /api/v1/sql/saved", s.handleSQLSavedList)
+	mux.HandleFunc("POST /api/v1/sql/saved", s.handleSQLSavedCreate)
+	mux.HandleFunc("DELETE /api/v1/sql/saved/{id}", s.handleSQLSavedDelete)
+
+	mux.HandleFunc("GET /api/v1/domain", s.handleDomain)
 
 	mux.HandleFunc("/", s.handleStatic)
 	return s.middleware(mux)

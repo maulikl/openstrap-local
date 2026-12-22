@@ -17,13 +17,15 @@ import (
 
 // InsightCard is one prioritised finding.
 type InsightCard struct {
-	ID       string `json:"id"`
-	Category string `json:"category"`
-	Severity string `json:"severity"`
-	Title    string `json:"title"`
-	Metric   string `json:"metric"`
-	Detail   string `json:"detail"`
-	Evidence string `json:"evidence"`
+	ID          string `json:"id"`
+	Category    string `json:"category"`
+	Severity    string `json:"severity"`
+	Title       string `json:"title"`
+	Metric      string `json:"metric"`
+	Detail      string `json:"detail"`
+	Evidence    string `json:"evidence"`
+	WhatItMeans string `json:"whatItMeans,omitempty"`
+	WhatToTry   string `json:"whatToTry,omitempty"`
 }
 
 // ACWRCurrent is the latest acute:chronic workload ratio.
@@ -60,15 +62,17 @@ type AnomalySignal struct {
 
 // Anomaly is one multi-signal anomaly day.
 type Anomaly struct {
-	Date     string          `json:"date"`
-	Severity string          `json:"severity"`
-	Score    *float64        `json:"score"`
-	Source   string          `json:"source"`
-	Signals  []AnomalySignal `json:"signals"`
-	Summary  string          `json:"summary"`
+	Date          string          `json:"date"`
+	Severity      string          `json:"severity"`
+	Score         *float64        `json:"score"`
+	Source        string          `json:"source"`
+	Signals       []AnomalySignal `json:"signals"`
+	Summary       string          `json:"summary"`
+	PersistedDays int             `json:"persistedDays"`
+	Sustained     bool            `json:"sustained"`
 }
 
-// Correlation is one lagged Pearson correlation.
+// Correlation is one calendar-aligned lagged correlation.
 type Correlation struct {
 	XMetric        string   `json:"xMetric"`
 	YMetric        string   `json:"yMetric"`
@@ -78,6 +82,12 @@ type Correlation struct {
 	Strength       string   `json:"strength"`
 	Direction      string   `json:"direction"`
 	Interpretation string   `json:"interpretation"`
+	SpearmanR      *float64 `json:"spearmanR"`
+	NEff           *float64 `json:"nEff"`
+	PValue         *float64 `json:"pValue"`
+	QValue         *float64 `json:"qValue"`
+	Significant    bool     `json:"significant"`
+	PlainMeaning   string   `json:"plainMeaning"`
 }
 
 // WeekdayPattern is the Sun–Sat rhythm summary.
@@ -102,27 +112,6 @@ type WorkoutImpact struct {
 	NextDayRhrDelta       *float64 `json:"nextDayRhrDelta"`
 }
 
-// SleepTrendPoint is one day of sleep architecture.
-type SleepTrendPoint struct {
-	Date       string   `json:"date"`
-	TstMin     *float64 `json:"tstMin"`
-	RemMin     *float64 `json:"remMin"`
-	DeepMin    *float64 `json:"deepMin"`
-	LightMin   *float64 `json:"lightMin"`
-	Efficiency *float64 `json:"efficiency"`
-}
-
-// SleepArchitecture is the sleep block.
-type SleepArchitecture struct {
-	AvgTstMin        *float64          `json:"avgTstMin"`
-	AvgRemPct        *float64          `json:"avgRemPct"`
-	AvgDeepPct       *float64          `json:"avgDeepPct"`
-	AvgEfficiency    *float64          `json:"avgEfficiency"`
-	SleepDebt7dMin   *float64          `json:"sleepDebt7dMin"`
-	ConsistencyScore *float64          `json:"consistencyScore"`
-	Trend            []SleepTrendPoint `json:"trend"`
-}
-
 // DeterministicResult is GET /insights/deterministic.
 type DeterministicResult struct {
 	GeneratedAt          string                     `json:"generatedAt"`
@@ -135,13 +124,23 @@ type DeterministicResult struct {
 	WeekdayPatterns      []WeekdayPattern           `json:"weekdayPatterns"`
 	WorkoutImpacts       []WorkoutImpact            `json:"workoutImpacts"`
 	SleepArchitecture    SleepArchitecture          `json:"sleepArchitecture"`
+	Autonomic            AutonomicSummary           `json:"autonomic"`
+	LoadAnalysis         LoadAnalysis               `json:"loadAnalysis"`
+	AllostaticLoad       AllostaticLoad             `json:"allostaticLoad"`
+	Longitudinal         LongitudinalSummary        `json:"longitudinal"`
 	RawTelemetryInsights analytics.TelemetrySummary `json:"rawTelemetryInsights"`
+
+	// Internal context used by dossier and offline report builders.
+	sessions    []model.Session
+	annotations []model.Annotation
+	tzOffsetMin int
 }
 
 // Input is everything the deterministic engine needs.
 type Input struct {
 	Days        []model.DayPoint
 	Sessions    []model.Session
+	Annotations []model.Annotation
 	Telemetry   *analytics.TelemetrySummary
 	BandEvents  int64
 	TZOffsetMin int
@@ -172,6 +171,16 @@ func Compute(in Input) *DeterministicResult {
 		WeekdayPatterns:   make([]WeekdayPattern, 0),
 		WorkoutImpacts:    make([]WorkoutImpact, 0),
 		SleepArchitecture: SleepArchitecture{Trend: make([]SleepTrendPoint, 0)},
+		Longitudinal: LongitudinalSummary{
+			Regimes: make([]RegimeSummary, 0), MonthlyCohorts: make([]MonthlyCohort, 0),
+			Slopes: make([]SlopeResult, 0),
+			PeriodComparison: PeriodComparison{
+				Last30dVsPrior30d: PeriodWindowDelta{Deltas: map[string]*float64{}, PctDeltas: map[string]*float64{}},
+				Last90dVsPrior90d: PeriodWindowDelta{Deltas: map[string]*float64{}, PctDeltas: map[string]*float64{}},
+			},
+		},
+		LoadAnalysis: LoadAnalysis{WeeklySeries: make([]WeeklyLoadPoint, 0)},
+		sessions:     in.Sessions, annotations: in.Annotations, tzOffsetMin: in.TZOffsetMin,
 	}
 	if in.Telemetry != nil {
 		res.RawTelemetryInsights = *in.Telemetry
@@ -191,11 +200,15 @@ func Compute(in Input) *DeterministicResult {
 		viewSet[d.Date] = struct{}{}
 	}
 	res.ACWR = computeACWR(days, view, times, viewSet)
-	res.Anomalies = computeAnomalies(days, view, times, viewSet)
-	res.Correlations = computeCorrelations(view)
+	res.Anomalies = computeAnomalies(days, view)
+	res.Correlations = computeCorrelations(days, view)
 	res.WeekdayPatterns = computeWeekdays(view, times[start:])
 	res.WorkoutImpacts = computeWorkoutImpacts(days, in.Sessions, view, in.TZOffsetMin, times)
 	res.SleepArchitecture = computeSleep(days, view)
+	res.Autonomic = computeAutonomic(days, view)
+	res.LoadAnalysis = computeLoadAnalysis(days, view, in.Sessions, in.TZOffsetMin)
+	res.AllostaticLoad = computeAllostatic(days, view)
+	res.Longitudinal = computeLongitudinal(days, view, in.Sessions, in.TZOffsetMin)
 	res.DataQualityNote = qualityNote(days, view)
 	res.Cards = buildCards(res, days, view, byDate, times)
 	return res
@@ -246,58 +259,81 @@ func acwrZone(r float64) string {
 
 // --- anomalies ---
 
-func computeAnomalies(days, view []model.DayPoint, times []time.Time, viewSet map[string]struct{}) []Anomaly {
+func computeAnomalies(days, view []model.DayPoint) []Anomaly {
+	cal := buildCalendar(days)
+	viewSet := make(map[string]struct{}, len(view))
+	for _, d := range view {
+		viewSet[d.Date] = struct{}{}
+	}
 	out := make([]Anomaly, 0)
-	for i := range days {
-		d := days[i]
-		if _, ok := viewSet[d.Date]; !ok {
+	for _, d := range view {
+		if !usableDay(d) {
 			continue
-		}
-		type spec struct {
-			metric    string
-			operator  string
-			threshold float64
-		}
-		specs := []spec{
-			{"rhr", ">", 1.5},
-			{"rmssd", "<", -1.2},
-			{"resp_rate", ">", 1.5},
-			{"readiness", "<", -1.5},
-			{"skin_temp_z", ">", 1.5},
 		}
 		var signals []AnomalySignal
 		score := 0.0
-		for _, s := range specs {
-			v := d.Get(s.metric)
-			if v == nil {
+		seenHRV := false
+		for _, spec := range robustSignalSpecs {
+			z, val, base, ok := robustHostileZ(cal, d, spec)
+			if !ok || z <= 1.5 {
 				continue
 			}
-			base, sd, n := priorStats(days, times, i, 28, s.metric)
-			if n < 7 || sd == nil || *sd == 0 {
-				continue
+			signed, _, _, okSigned := robustSignedZ(cal, d, spec)
+			if !okSigned {
+				signed = z
 			}
-			z := (*v - *base) / *sd
-			hit := (s.operator == ">" && z > s.threshold) || (s.operator == "<" && z < s.threshold)
-			if !hit {
-				continue
+			signals = append(signals, AnomalySignal{
+				Metric: spec.Metric, Value: ptr(val), Baseline: ptr(base), ZScore: ptr(signed),
+			})
+			score += math.Abs(z)
+			if spec.Metric == "ln_rmssd" {
+				seenHRV = true
 			}
-			signals = append(signals, AnomalySignal{Metric: s.metric, Value: v, Baseline: base, ZScore: ptr(z)})
+		}
+		// Backward-compatible RMSSD alias alongside the log-scale HRV signal.
+		if seenHRV {
+			rmssdSpec := robustSignalSpec{Metric: "rmssd", Direction: -1, Floor: 0.5}
+			if z, val, base, ok := robustHostileZ(cal, d, rmssdSpec); ok && z > 1.5 {
+				signals = append(signals, AnomalySignal{
+					Metric: "rmssd", Value: ptr(val), Baseline: ptr(base), ZScore: ptr(-z),
+				})
+			}
+		}
+		// Legacy readiness signal retained additively.
+		readSpec := robustSignalSpec{Metric: "readiness", Direction: -1, Floor: 0.5}
+		if z, val, base, ok := robustHostileZ(cal, d, readSpec); ok && z > 1.5 {
+			signals = append(signals, AnomalySignal{
+				Metric: "readiness", Value: ptr(val), Baseline: ptr(base), ZScore: ptr(-z),
+			})
 			score += math.Abs(z)
 		}
 		if len(signals) < 2 {
 			continue
 		}
+		persisted, sustained := persistenceFor(cal, d.Date)
 		severity := "watch"
-		if score >= 3.5 || hasReadinessAlert(signals) {
+		if score >= 3.5 || hasReadinessAlert(signals) || sustained {
 			severity = "alert"
 		}
 		var parts []string
+		seenPart := map[string]bool{}
 		for _, s := range signals {
-			parts = append(parts, fmt.Sprintf("%s %+.1fz", strings.ToUpper(s.Metric), *s.ZScore))
+			if s.Metric == "rmssd" {
+				continue
+			}
+			key := strings.ToUpper(s.Metric)
+			if seenPart[key] {
+				continue
+			}
+			seenPart[key] = true
+			if s.ZScore != nil {
+				parts = append(parts, fmt.Sprintf("%s %+.1fz", key, *s.ZScore))
+			}
 		}
 		out = append(out, Anomaly{
 			Date: d.Date, Severity: severity, Score: ptr(score), Source: d.Source,
 			Signals: signals, Summary: strings.Join(parts, ", "),
+			PersistedDays: persisted, Sustained: sustained,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Date > out[j].Date })
@@ -305,6 +341,63 @@ func computeAnomalies(days, view []model.DayPoint, times []time.Time, viewSet ma
 		out = out[:30]
 	}
 	return out
+}
+
+func persistenceFor(cal map[string]model.DayPoint, date string) (persistedDays int, sustained bool) {
+	dayStressed := func(d model.DayPoint) bool {
+		med, n, ok := dayMedianHostileZ(cal, d)
+		if !ok || n == 0 {
+			return false
+		}
+		if med >= 1.5 {
+			return true
+		}
+		elevated := 0
+		for _, spec := range robustSignalSpecs {
+			if z, _, _, okZ := robustHostileZ(cal, d, spec); okZ && z >= 1.5 {
+				elevated++
+			}
+		}
+		return elevated >= 2
+	}
+	// Consecutive days ending at date with a hostile median or >=2 elevated signals.
+	for back := 0; back < 14; back++ {
+		d, ok := cal[dateAdd(date, -back)]
+		if !ok || !usableDay(d) {
+			break
+		}
+		med, n, okMed := dayMedianHostileZ(cal, d)
+		if !okMed || n == 0 || (med < 1.0 && !dayStressed(d)) {
+			break
+		}
+		persistedDays++
+	}
+	stressed := 0
+	for back := 0; back < 3; back++ {
+		d, ok := cal[dateAdd(date, -back)]
+		if !ok || !usableDay(d) {
+			continue
+		}
+		if dayStressed(d) {
+			stressed++
+		}
+	}
+	sustained = stressed >= 2
+	return persistedDays, sustained
+}
+
+func dayMedianHostileZ(cal map[string]model.DayPoint, d model.DayPoint) (float64, int, bool) {
+	var zs []float64
+	for _, spec := range robustSignalSpecs {
+		if z, _, _, ok := robustHostileZ(cal, d, spec); ok {
+			zs = append(zs, z)
+		}
+	}
+	if len(zs) == 0 {
+		return 0, 0, false
+	}
+	med, ok := median(zs)
+	return med, len(zs), ok
 }
 
 func hasReadinessAlert(signals []AnomalySignal) bool {
@@ -323,7 +416,8 @@ type pair struct {
 	lag  int
 }
 
-func computeCorrelations(view []model.DayPoint) []Correlation {
+func computeCorrelations(days, view []model.DayPoint) []Correlation {
+	cal := buildCalendar(days)
 	pairs := []pair{
 		{"strain", "rmssd", 1},
 		{"strain", "readiness", 1},
@@ -332,13 +426,26 @@ func computeCorrelations(view []model.DayPoint) []Correlation {
 		{"efficiency", "readiness", 0},
 		{"rhr", "rmssd", 0},
 	}
-	out := make([]Correlation, 0)
+	type pending struct {
+		idx int
+		p   float64
+	}
+	out := make([]Correlation, 0, len(pairs))
+	var pendingP []pending
 	for _, p := range pairs {
 		var xs, ys []float64
-		for i := 0; i+p.lag < len(view); i++ {
-			x := view[i].Get(p.x)
-			y := view[i+p.lag].Get(p.y)
-			if x == nil || y == nil {
+		for _, d := range view {
+			x := metricValue(d, p.x)
+			if x == nil {
+				continue
+			}
+			targetDate := dateAdd(d.Date, p.lag)
+			td, ok := cal[targetDate]
+			if !ok {
+				continue
+			}
+			y := metricValue(td, p.y)
+			if y == nil {
 				continue
 			}
 			xs = append(xs, *x)
@@ -352,40 +459,68 @@ func computeCorrelations(view []model.DayPoint) []Correlation {
 			continue
 		}
 		strength, direction := describeR(r)
+		rho := r
+		if s, okS := spearman(xs, ys); okS {
+			rho = s
+		}
+		nEff := effectiveSampleSize(xs, ys)
+		pval := twoSidedPFromR(r, nEff)
 		lagTxt := "same day"
 		if p.lag == 1 {
 			lagTxt = "next day"
+		} else if p.lag > 1 {
+			lagTxt = fmt.Sprintf("%d days later", p.lag)
+		} else if p.lag < 0 {
+			lagTxt = fmt.Sprintf("%d days earlier", -p.lag)
 		}
-		out = append(out, Correlation{
+		c := Correlation{
 			XMetric: p.x, YMetric: p.y, LagDays: p.lag, R: ptr(r), N: len(xs),
 			Strength: strength, Direction: direction,
 			Interpretation: fmt.Sprintf("%s %s is %sly associated with %s %s (r=%.2f, n=%d).",
 				p.x, "today", direction, p.y, lagTxt, r, len(xs)),
-		})
+			SpearmanR: ptr(rho), NEff: ptr(nEff), PValue: ptr(pval),
+		}
+		pendingP = append(pendingP, pending{idx: len(out), p: pval})
+		out = append(out, c)
+	}
+	if len(pendingP) > 0 {
+		pvals := make([]float64, len(pendingP))
+		for i, pp := range pendingP {
+			pvals[i] = pp.p
+		}
+		qvals := bhAdjust(pvals)
+		for i, pp := range pendingP {
+			q := qvals[i]
+			c := &out[pp.idx]
+			c.QValue = ptr(q)
+			c.Significant = q <= 0.10 && c.N >= 30
+			c.PlainMeaning = correlationPlainMeaning(*c)
+		}
 	}
 	return out
 }
 
-func pearson(xs, ys []float64) (float64, bool) {
-	n := float64(len(xs))
-	var sx, sy float64
-	for i := range xs {
-		sx += xs[i]
-		sy += ys[i]
+func correlationPlainMeaning(c Correlation) string {
+	lagTxt := "the same day"
+	if c.LagDays == 1 {
+		lagTxt = "the next day"
+	} else if c.LagDays > 1 {
+		lagTxt = fmt.Sprintf("%d days later", c.LagDays)
 	}
-	mx, my := sx/n, sy/n
-	var num, dx2, dy2 float64
-	for i := range xs {
-		dx := xs[i] - mx
-		dy := ys[i] - my
-		num += dx * dy
-		dx2 += dx * dx
-		dy2 += dy * dy
+	verb := "tends to be higher"
+	if c.Direction == "negative" {
+		verb = "tends to be lower"
 	}
-	if dx2 == 0 || dy2 == 0 {
-		return 0, false
+	base := fmt.Sprintf("When %s is higher, %s %s %s", metricLabel(c.XMetric), metricLabel(c.YMetric), lagTxt, verb)
+	if c.R != nil {
+		base += fmt.Sprintf(" (r=%.2f, n=%d)", *c.R, c.N)
 	}
-	return num / math.Sqrt(dx2*dy2), true
+	if c.Significant {
+		base += ". This pattern survives multiple-comparison correction, though it is still a correlation rather than proof of cause."
+	} else {
+		base += ". This pattern is not strong enough to rule out normal day-to-day noise."
+	}
+	return base
 }
 
 func describeR(r float64) (strength, direction string) {
@@ -433,7 +568,7 @@ func computeWeekdays(view []model.DayPoint, times []time.Time) []WeekdayPattern 
 		w := int(times[i].Weekday())
 		accs[w].count++
 		for _, k := range []string{"readiness", "rmssd", "rhr", "strain", "tst_min"} {
-			if v := d.Get(k); v != nil {
+			if v := metricValue(d, k); v != nil {
 				accs[w].vals[k] = append(accs[w].vals[k], *v)
 			}
 		}
@@ -493,17 +628,17 @@ func computeWorkoutImpacts(days []model.DayPoint, sessions []model.Session, view
 		}
 		nd := days[idx]
 		if base, _, n := priorStats(days, times, idx, 28, "readiness"); n >= 7 {
-			if v := nd.Get("readiness"); v != nil {
+			if v := metricValue(nd, "readiness"); v != nil {
 				a.readinessDelta = append(a.readinessDelta, *v-*base)
 			}
 		}
 		if base, _, n := priorStats(days, times, idx, 28, "rmssd"); n >= 7 && *base != 0 {
-			if v := nd.Get("rmssd"); v != nil {
+			if v := metricValue(nd, "rmssd"); v != nil {
 				a.hrvPctDelta = append(a.hrvPctDelta, (*v-*base) / *base * 100)
 			}
 		}
 		if base, _, n := priorStats(days, times, idx, 28, "rhr"); n >= 7 {
-			if v := nd.Get("rhr"); v != nil {
+			if v := metricValue(nd, "rhr"); v != nil {
 				a.rhrDelta = append(a.rhrDelta, *v-*base)
 			}
 		}
@@ -529,112 +664,6 @@ func computeWorkoutImpacts(days []model.DayPoint, sessions []model.Session, view
 	return out
 }
 
-// --- sleep ---
-
-func computeSleep(days, view []model.DayPoint) SleepArchitecture {
-	out := SleepArchitecture{Trend: make([]SleepTrendPoint, 0)}
-	var tst, remPct, deepPct, eff []float64
-	for _, d := range view {
-		t := d.Get("tst_min")
-		if t != nil {
-			tst = append(tst, *t)
-			if r := d.Get("rem_min"); r != nil && *t > 0 {
-				remPct = append(remPct, *r / *t * 100)
-			}
-			if dp := d.Get("deep_min"); dp != nil && *t > 0 {
-				deepPct = append(deepPct, *dp / *t * 100)
-			}
-		}
-		if e := d.Get("efficiency"); e != nil {
-			eff = append(eff, *e)
-		}
-	}
-	out.AvgTstMin = meanPtr(tst)
-	out.AvgRemPct = meanPtr(remPct)
-	out.AvgDeepPct = meanPtr(deepPct)
-	out.AvgEfficiency = meanPtr(eff)
-
-	// Sleep debt: last 7 calendar days ending at the latest day.
-	if len(view) > 0 {
-		last := view[len(view)-1].Date
-		debt := 0.0
-		have := 0
-		need := 480.0
-		// Personal baseline, if higher than 480.
-		if len(days) > 28 {
-			var hist []float64
-			for i := len(days) - 29; i < len(days)-1; i++ {
-				if v := days[i].Get("tst_min"); v != nil {
-					hist = append(hist, *v)
-				}
-			}
-			if m := meanPtr(hist); m != nil && *m > need {
-				need = *m
-			}
-		}
-		viewByDate := make(map[string]model.DayPoint, len(view))
-		for _, d := range view {
-			viewByDate[d.Date] = d
-		}
-		if lastT, err := time.Parse("2006-01-02", last); err == nil {
-			for back := 0; back < 7; back++ {
-				d := lastT.AddDate(0, 0, -back).Format("2006-01-02")
-				dp, ok := viewByDate[d]
-				if !ok {
-					continue
-				}
-				v := dp.Get("tst_min")
-				if v == nil {
-					continue
-				}
-				have++
-				if *v < need {
-					debt += need - *v
-				}
-			}
-		}
-		if have > 0 {
-			out.SleepDebt7dMin = ptr(debt)
-		}
-	}
-	// Consistency over the last 28 days available.
-	var recent []float64
-	for i := len(view) - 1; i >= 0 && len(recent) < 28; i-- {
-		if v := view[i].Get("tst_min"); v != nil {
-			recent = append(recent, *v)
-		}
-	}
-	if len(recent) >= 7 {
-		if m := meanPtr(recent); m != nil && *m > 0 {
-			if sd := sdPtr(recent); sd != nil {
-				score := 100 - (*sd / *m * 100)
-				if score < 0 {
-					score = 0
-				}
-				if score > 100 {
-					score = 100
-				}
-				out.ConsistencyScore = ptr(math.Round(score))
-			}
-		}
-	}
-	// Trend: last 30 days of the reporting window.
-	start := 0
-	if len(view) > 30 {
-		start = len(view) - 30
-	}
-	for _, d := range view[start:] {
-		if d.Get("tst_min") == nil {
-			continue
-		}
-		out.Trend = append(out.Trend, SleepTrendPoint{
-			Date: d.Date, TstMin: d.Get("tst_min"), RemMin: d.Get("rem_min"),
-			DeepMin: d.Get("deep_min"), LightMin: d.Get("light_min"), Efficiency: d.Get("efficiency"),
-		})
-	}
-	return out
-}
-
 // --- cards ---
 
 func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate map[string]model.DayPoint, times []time.Time) []InsightCard {
@@ -655,7 +684,9 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 			ID: "acwr-current", Category: "load", Severity: sev,
 			Title:  fmt.Sprintf("Training load ratio %.2f (%s)", *c.Ratio, c.Zone),
 			Metric: "strain", Detail: fmt.Sprintf("Acute 7-day strain is %.1f against a chronic 28-day baseline of %.1f (%s).", *c.Acute7d, *c.Chronic28d, c.Zone),
-			Evidence: fmt.Sprintf("%s: acute7d=%.2f, chronic28d=%.2f, ratio=%.2f", c.Date, *c.Acute7d, *c.Chronic28d, *c.Ratio),
+			Evidence:    fmt.Sprintf("%s: acute7d=%.2f, chronic28d=%.2f, ratio=%.2f", c.Date, *c.Acute7d, *c.Chronic28d, *c.Ratio),
+			WhatItMeans: fmt.Sprintf("Your recent 7-day training load is %.0f%% of your 28-day baseline, which lands in the %s range.", *c.Ratio*100, c.Zone),
+			WhatToTry:   cardLoadTip(c.Zone),
 		})
 	}
 	if len(res.Anomalies) > 0 {
@@ -671,7 +702,9 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 			ID: "anomaly-latest", Category: "anomaly", Severity: sev,
 			Title:  fmt.Sprintf("Recovery signals diverged on %s", a.Date),
 			Metric: "readiness", Detail: a.Summary,
-			Evidence: fmt.Sprintf("%s (%s), combined score %.1f", a.Date, a.Source, *a.Score),
+			Evidence:    fmt.Sprintf("%s (%s), combined score %.1f", a.Date, a.Source, *a.Score),
+			WhatItMeans: "Several recovery measurements moved away from your personal baseline on the same day. This is a signal to pay attention to recovery, not a medical diagnosis.",
+			WhatToTry:   "Take it easier today, prioritize sleep and fluids, and watch whether the signals return toward baseline over the next 2–3 days.",
 		})
 	}
 	// Strongest correlation.
@@ -690,7 +723,9 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 			ID: "correlation-top", Category: "correlation", Severity: "info",
 			Title:  fmt.Sprintf("%s and %s move %sly", metricLabel(best.XMetric), metricLabel(best.YMetric), best.Direction),
 			Metric: best.XMetric, Detail: best.Interpretation,
-			Evidence: fmt.Sprintf("Pearson r=%.2f, n=%d, lag=%d day(s)", *best.R, best.N, best.LagDays),
+			Evidence:    fmt.Sprintf("Pearson r=%.2f, n=%d, lag=%d day(s)", *best.R, best.N, best.LagDays),
+			WhatItMeans: best.PlainMeaning,
+			WhatToTry:   "Use this as a personal pattern to test, not a rule: change one habit at a time and see whether the relationship holds over several weeks.",
 		})
 	}
 	if res.SleepArchitecture.SleepDebt7dMin != nil {
@@ -705,7 +740,9 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 			ID: "sleep-debt", Category: "sleep", Severity: sev,
 			Title:  fmt.Sprintf("%.0f min of sleep debt over 7 days", debt),
 			Metric: "tst_min", Detail: "Compared with a personal nightly need of at least 480 minutes.",
-			Evidence: fmt.Sprintf("7-day deficit %.0f min; average TST %s min", debt, fptr(res.SleepArchitecture.AvgTstMin)),
+			Evidence:    fmt.Sprintf("7-day deficit %.0f min; average TST %s min", debt, fptr(res.SleepArchitecture.AvgTstMin)),
+			WhatItMeans: fmt.Sprintf("Over the last 7 days you slept about %.0f minutes less than your nightly need in total.", debt),
+			WhatToTry:   "Protect an extra 30–45 minutes of sleep for the next few nights rather than trying to repay it all at once.",
 		})
 	}
 	if res.SleepArchitecture.ConsistencyScore != nil {
@@ -720,7 +757,42 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 			ID: "sleep-consistency", Category: "sleep", Severity: sev,
 			Title:  fmt.Sprintf("Sleep duration consistency %.0f/100", score),
 			Metric: "tst_min", Detail: "Lower variability in nightly sleep duration is associated with steadier recovery.",
-			Evidence: fmt.Sprintf("28-day duration consistency score %.0f", score),
+			Evidence:    fmt.Sprintf("28-day duration consistency score %.0f", score),
+			WhatItMeans: "A higher score means your nightly sleep duration is more predictable from day to day.",
+			WhatToTry:   "Pick a 30-minute target bedtime and wake window and keep it steady across the week.",
+		})
+	}
+	if res.SleepArchitecture.SocialJetlagMin != nil && *res.SleepArchitecture.SocialJetlagMin >= 60 {
+		cards = append(cards, InsightCard{
+			ID: "social-jetlag", Category: "sleep", Severity: "warning",
+			Title:       fmt.Sprintf("Body-clock shift of %.0f minutes on free days", *res.SleepArchitecture.SocialJetlagMin),
+			Metric:      "midsleep_sec",
+			Detail:      fmt.Sprintf("Free-day midsleep is %.0f minutes different from work days.", *res.SleepArchitecture.SocialJetlagMin),
+			Evidence:    fmt.Sprintf("free nights=%d, work nights=%d", res.SleepArchitecture.SocialJetlagFreeNights, res.SleepArchitecture.SocialJetlagWorkNights),
+			WhatItMeans: "Your sleep midpoint moves later on free days, which can feel like jet lag at the start of the work week.",
+			WhatToTry:   "Shift your free-day wake time 20–30 minutes closer to your work-day time and get bright light soon after waking.",
+		})
+	}
+	if res.Autonomic.Pattern != "" && res.Autonomic.Pattern != "calibrating" {
+		sev := "positive"
+		if res.Autonomic.Pattern != "adapted" {
+			sev = "warning"
+		}
+		cards = append(cards, InsightCard{
+			ID: "autonomic-pattern", Category: "recovery", Severity: sev,
+			Title: res.Autonomic.Headline, Metric: "ln_rmssd", Detail: res.Autonomic.WhatItMeans,
+			Evidence:    fmt.Sprintf("lnRMSSD7d=%s, baseline60d=%s, SWC=%s, pattern=%s", fptr(res.Autonomic.LnRMSSD7d), fptr(res.Autonomic.Baseline60d), fptr(res.Autonomic.SWC), res.Autonomic.Pattern),
+			WhatItMeans: res.Autonomic.WhatItMeans, WhatToTry: res.Autonomic.WhatToTry,
+		})
+	}
+	if res.LoadAnalysis.Monotony != nil && res.LoadAnalysis.MonotonyFlagged {
+		cards = append(cards, InsightCard{
+			ID: "load-monotony", Category: "load", Severity: "warning",
+			Title:  fmt.Sprintf("Training monotony %.2f is above your personal 75th percentile", *res.LoadAnalysis.Monotony),
+			Metric: "strain", Detail: res.LoadAnalysis.WhatItMeans,
+			Evidence:    fmt.Sprintf("monotony=%.2f, fosterStrain=%s", *res.LoadAnalysis.Monotony, fptr(res.LoadAnalysis.FosterStrain)),
+			WhatItMeans: "Similar training loads every day with little easy/hard contrast can accumulate fatigue.",
+			WhatToTry:   res.LoadAnalysis.WhatToTry,
 		})
 	}
 	// Most negative workout impact.
@@ -747,7 +819,9 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 			ID: "workout-impact", Category: "recovery", Severity: sev,
 			Title:  fmt.Sprintf("%s lowers next-day readiness by %.1f", strings.ReplaceAll(worst.Type, "_", " "), -*worst.NextDayReadinessDelta),
 			Metric: "readiness", Detail: fmt.Sprintf("%d sessions, average strain %s; next-day HRV change %s.", worst.Count, fptr(worst.AvgStrain), hrv),
-			Evidence: fmt.Sprintf("next-day readiness delta %.1f vs pre-session 28-day baseline", *worst.NextDayReadinessDelta),
+			Evidence:    fmt.Sprintf("next-day readiness delta %.1f vs pre-session 28-day baseline", *worst.NextDayReadinessDelta),
+			WhatItMeans: fmt.Sprintf("Days after %s sessions tend to show lower readiness than your usual baseline.", strings.ReplaceAll(worst.Type, "_", " ")),
+			WhatToTry:   "Give yourself a lighter day or extra sleep after this type of session and see whether the next-day dip shrinks.",
 		})
 	}
 	// RHR and HRV vs baseline on the latest day.
@@ -755,7 +829,7 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 		latest := view[len(view)-1]
 		idx := len(days) - 1
 		if b, sd, n := priorStats(days, times, idx, 28, "rhr"); n >= 7 && sd != nil && *sd > 0 {
-			if v := latest.Get("rhr"); v != nil {
+			if v := metricValue(latest, "rhr"); v != nil {
 				z := (*v - *b) / *sd
 				sev := "info"
 				if z > 1.5 {
@@ -767,12 +841,14 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 					ID: "rhr-latest", Category: "recovery", Severity: sev,
 					Title:  fmt.Sprintf("Resting HR %.0f bpm (%+.1f vs baseline)", *v, *v-*b),
 					Metric: "rhr", Detail: fmt.Sprintf("Your 28-day resting HR baseline is %.1f bpm.", *b),
-					Evidence: fmt.Sprintf("%s: rhr=%.0f, baseline=%.1f, z=%+.1f", latest.Date, *v, *b, z),
+					Evidence:    fmt.Sprintf("%s: rhr=%.0f, baseline=%.1f, z=%+.1f", latest.Date, *v, *b, z),
+					WhatItMeans: fmt.Sprintf("Your latest resting heart rate is %.1f bpm %s your 28-day baseline.", math.Abs(*v-*b), map[bool]string{true: "above", false: "below"}[*v >= *b]),
+					WhatToTry:   "Compare it with how recovered you feel; if it stays elevated with lower HRV, ease training and prioritize sleep.",
 				})
 			}
 		}
 		if b, sd, n := priorStats(days, times, idx, 28, "rmssd"); n >= 7 && sd != nil && *sd > 0 {
-			if v := latest.Get("rmssd"); v != nil {
+			if v := metricValue(latest, "rmssd"); v != nil {
 				z := (*v - *b) / *sd
 				sev := "info"
 				if z < -1.5 {
@@ -784,7 +860,9 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 					ID: "hrv-latest", Category: "recovery", Severity: sev,
 					Title:  fmt.Sprintf("HRV (RMSSD) %.0f ms (%+.1f vs baseline)", *v, *v-*b),
 					Metric: "rmssd", Detail: fmt.Sprintf("Your 28-day RMSSD baseline is %.1f ms.", *b),
-					Evidence: fmt.Sprintf("%s: rmssd=%.0f, baseline=%.1f, z=%+.1f", latest.Date, *v, *b, z),
+					Evidence:    fmt.Sprintf("%s: rmssd=%.0f, baseline=%.1f, z=%+.1f", latest.Date, *v, *b, z),
+					WhatItMeans: fmt.Sprintf("Your latest HRV is %.1f ms %s your 28-day baseline; single-day HRV naturally bounces around.", math.Abs(*v-*b), map[bool]string{true: "above", false: "below"}[*v >= *b]),
+					WhatToTry:   "Judge HRV by the 7-day trend rather than one reading, and keep sleep and training steady for the next few days.",
 				})
 			}
 		}
@@ -813,12 +891,27 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 			ID: "raw-signal", Category: "raw", Severity: sev,
 			Title: "Raw band telemetry quality", Metric: "signal_quality_logvar",
 			Detail: detail, Evidence: evidence,
+			WhatItMeans: "This checks how clean the raw heart-rate signal was during recorded sessions.",
+			WhatToTry:   "Keep the band snug and charged; if signal quality is low, re-seat the band before relying on raw HRV values.",
 		})
 	}
 	sort.SliceStable(cards, func(i, j int) bool {
 		return severityRank(cards[i].Severity) < severityRank(cards[j].Severity)
 	})
 	return cards
+}
+
+func cardLoadTip(zone string) string {
+	switch zone {
+	case "overreaching":
+		return "Keep the next 5–7 days noticeably lighter and prioritize sleep so the 7-day load can settle."
+	case "building":
+		return "You are building load; keep the increase gradual and avoid stacking hard days."
+	case "undertraining":
+		return "If you feel recovered, add a modest session or two rather than a big jump."
+	default:
+		return "Keep progressing gradually and aim to keep weekly load near your recent average."
+	}
 }
 
 func severityRank(s string) int {
@@ -895,7 +988,7 @@ func priorStats(days []model.DayPoint, times []time.Time, i int, window int, met
 		if dj.IsZero() || dj.Before(start) || !dj.Before(t) {
 			continue
 		}
-		if v := days[j].Get(metric); v != nil {
+		if v := metricValue(days[j], metric); v != nil {
 			vals = append(vals, *v)
 		}
 	}
@@ -925,41 +1018,11 @@ func trailingMean(days []model.DayPoint, times []time.Time, i, window int, metri
 		if !inclusive && j == i {
 			continue
 		}
-		if v := days[j].Get(metric); v != nil {
+		if v := metricValue(days[j], metric); v != nil {
 			vals = append(vals, *v)
 		}
 	}
 	return meanPtr(vals)
-}
-
-func meanPtr(vals []float64) *float64 {
-	if len(vals) == 0 {
-		return nil
-	}
-	var s float64
-	for _, v := range vals {
-		s += v
-	}
-	m := s / float64(len(vals))
-	return &m
-}
-
-func sdPtr(vals []float64) *float64 {
-	if len(vals) < 2 {
-		return nil
-	}
-	m := 0.0
-	for _, v := range vals {
-		m += v
-	}
-	m /= float64(len(vals))
-	var s float64
-	for _, v := range vals {
-		d := v - m
-		s += d * d
-	}
-	sd := math.Sqrt(s / float64(len(vals)-1))
-	return &sd
 }
 
 func ptr(v float64) *float64 { return &v }

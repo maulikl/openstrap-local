@@ -209,6 +209,34 @@ func (s *Server) handleScanInbox(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"scanned": scanned, "ingested": runs})
 }
 
+func (s *Server) handleDomain(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	counts, err := s.Store.DomainCounts(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if counts == nil {
+		counts = map[string]int{}
+	}
+	limit := queryInt(r, "limit", 100)
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	rows, err := s.Store.ListDomainRows(ctx, strings.TrimSpace(r.URL.Query().Get("table")), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rows == nil {
+		rows = []model.DomainRow{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"counts": counts, "rows": rows})
+}
+
 func queryInt(r *http.Request, name string, def int) int {
 	v := r.URL.Query().Get(name)
 	if v == "" {

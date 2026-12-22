@@ -2,10 +2,13 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
+	"openstrap-local/internal/model"
 	"openstrap-local/internal/sqlguard"
 )
 
@@ -77,4 +80,61 @@ func (s *Server) handleSQLExport(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusBadRequest, "format must be csv or parquet")
 	}
+}
+
+type savedQueryInput struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	SQL         string `json:"sql"`
+}
+
+func (s *Server) handleSQLSavedList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Store.ListSavedQueries(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []model.SavedQuery{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queries": list, "saved": list})
+}
+
+func (s *Server) handleSQLSavedCreate(w http.ResponseWriter, r *http.Request) {
+	var in savedQueryInput
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(in.SQL) == "" {
+		writeError(w, http.StatusBadRequest, "sql is required")
+		return
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = "Untitled query"
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	q := model.SavedQuery{
+		ID: fmt.Sprintf("sq_%d", time.Now().UnixNano()), Title: title,
+		Description: in.Description, SQL: in.SQL, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.Store.SaveSavedQuery(r.Context(), q); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleSQLSavedDelete(w http.ResponseWriter, r *http.Request) {
+	ok, err := s.Store.DeleteSavedQuery(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusNotFound, "saved query not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

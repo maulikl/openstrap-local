@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DASH, fmtNumber, fmtRelative, fmtSigned, fmtSleepHours, mean, parseDay } from './format';
+import {
+  DASH,
+  fmtClockSec,
+  fmtNumber,
+  fmtRelative,
+  fmtSigned,
+  fmtSignedMin,
+  fmtSleepHours,
+  mean,
+  parseDay,
+} from './format';
 
 describe('parseDay', () => {
   it('parses YYYY-MM-DD into a local-noon Date without timezone shifts', () => {
@@ -79,6 +89,35 @@ describe('fmtRelative', () => {
     expect(fmtRelative(null)).toBe(DASH);
     expect(fmtRelative('')).toBe(DASH);
     expect(fmtRelative('not-a-date')).toBe(DASH);
+  });
+});
+
+describe('fmtClockSec', () => {
+  it('formats local seconds-since-midnight as 12-hour clock times', () => {
+    expect(fmtClockSec(0)).toBe('12:00 AM');
+    expect(fmtClockSec(24300)).toBe('6:45 AM');
+    expect(fmtClockSec(12 * 3600)).toBe('12:00 PM');
+    expect(fmtClockSec(82800)).toBe('11:00 PM');
+    expect(fmtClockSec(83700)).toBe('11:15 PM');
+    expect(fmtClockSec(86399)).toBe('11:59 PM');
+  });
+
+  it('wraps negative / overflowing seconds and is null-safe', () => {
+    expect(fmtClockSec(86400 + 24300)).toBe('6:45 AM');
+    expect(fmtClockSec(-3600)).toBe('11:00 PM');
+    expect(fmtClockSec(null)).toBe(DASH);
+    expect(fmtClockSec(undefined)).toBe(DASH);
+    expect(fmtClockSec(Number.NaN)).toBe(DASH);
+  });
+});
+
+describe('fmtSignedMin', () => {
+  it('formats signed minutes for social jetlag / sleep balance', () => {
+    expect(fmtSignedMin(45)).toBe('+45 min');
+    expect(fmtSignedMin(-30)).toBe('−30 min');
+    expect(fmtSignedMin(0)).toBe('±0 min');
+    expect(fmtSignedMin(90.5, 1)).toBe('+90.5 min');
+    expect(fmtSignedMin(null)).toBe(DASH);
   });
 });
 

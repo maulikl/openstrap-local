@@ -973,7 +973,7 @@ func TestAPIEndToEndHermetic(t *testing.T) {
 	// --- SQL Workbench ---
 	schema := mustOK(t, getReq(t, ts.URL, "/api/v1/sql/schema"), "sql schema").JSON
 	tables := arr(t, schema["tables"])
-	if len(tables) != 9 || len(arr(t, schema["presets"])) != 6 {
+	if len(tables) != 10 || len(arr(t, schema["presets"])) != 10 {
 		t.Fatalf("sql schema tables=%d presets=%d", len(tables), len(arr(t, schema["presets"])))
 	}
 	tableCounts := map[string]int{

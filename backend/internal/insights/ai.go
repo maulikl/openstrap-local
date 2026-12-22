@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -223,11 +224,15 @@ func (s *AIService) TestConfig(ctx context.Context, in ConfigInput) (bool, int64
 }
 
 var presetTitles = map[string]string{
-	"executive":      "Executive wellness briefing",
-	"training_load":  "Training load review",
-	"sleep_recovery": "Sleep and recovery review",
-	"anomaly_audit":  "Anomaly audit",
-	"custom":         "Custom analysis",
+	"executive":         "Executive wellness briefing",
+	"training_load":     "Training load review",
+	"sleep_recovery":    "Sleep and recovery review",
+	"anomaly_audit":     "Anomaly audit",
+	"custom":            "Custom analysis",
+	"quarterly_review":  "90-Day / Longitudinal Review",
+	"sleep_circadian":   "Sleep Regularity & Body Clock",
+	"seasonality_drift": "Long-Term Trends & Seasonality",
+	"experiment_review": "Annotations & N-of-1 Experiments",
 }
 
 var presetPrompts = map[string]string{
@@ -248,6 +253,22 @@ was native band or imported whoop_export data. Do not speculate about causes you
 cannot see in the dossier. Under 550 words.`,
 	"custom": `Answer the user's question using only the dossier. If the dossier
 does not contain the answer, say exactly what is missing. Under 550 words.`,
+	"quarterly_review": `Write a 90-day longitudinal review for the person whose
+data this is. Cover period-over-period shifts (30d and 90d), Theil-Sen slopes,
+provenance regimes/seams, autonomic HRV pattern, sleep regularity and social
+jetlag, training load and monotony, and what to focus on next. Under 650 words.`,
+	"sleep_circadian": `Analyse sleep regularity and the body clock only. Cover
+interval SRI, social jetlag, bedtime and wake-time circular SD, sleep duration
+consistency, 7-day debt and 14/28-day net balance, and deep/REM 28-day medians
+with the low-confidence stage caveat. Under 600 words.`,
+	"seasonality_drift": `Analyse long-term trends and seasonality only. Discuss
+Theil-Sen slopes with bootstrap CIs and SWC, monthly cohorts, period comparisons,
+year-over-year change when available, and seasonal decomposition status. Be
+explicit when there are not yet 12 months of data. Under 600 words.`,
+	"experiment_review": `Review the user's annotations and N-of-1 experiments.
+For each annotation explain the before/after comparison, whether changes exceed
+personal noise, and flag any comparison that crosses a sensor/provenance seam.
+Do not diagnose. Under 600 words.`,
 }
 
 const systemPrompt = `You are OpenStrap Local's analysis writer. You explain a
@@ -269,81 +290,254 @@ HARD RULES:
    word limit given in the task.
 8. If the data is too sparse for a claim, say so instead of guessing.`
 
+// SleepRegularitySummary is the sleep-regularity slice of the dossier.
+type SleepRegularitySummary struct {
+	IntervalSRI            *float64 `json:"intervalSri"`
+	SRI                    *float64 `json:"sri"`
+	SRIPairs               int      `json:"sriPairs"`
+	SRIMethod              string   `json:"sriMethod"`
+	IntervalSRI28d         *float64 `json:"intervalSri28d"`
+	SocialJetlagMin        *float64 `json:"socialJetlagMin"`
+	OnsetSdMin             *float64 `json:"onsetSdMin"`
+	OffsetSdMin            *float64 `json:"offsetSdMin"`
+	ConsistencyScore       *float64 `json:"consistencyScore"`
+	ConsistencyDays        int      `json:"consistencyDays"`
+	ConsistencyCoveragePct *float64 `json:"consistencyCoveragePct"`
+	GrossDebt7dMin         *float64 `json:"grossDebt7dMin"`
+	NetBalance14dMin       *float64 `json:"netBalance14dMin"`
+	NetBalance28dMin       *float64 `json:"netBalance28dMin"`
+	SleepNeedMin           *float64 `json:"sleepNeedMin"`
+	SleepNeedSource        string   `json:"sleepNeedSource"`
+	DeepPct28d             *float64 `json:"deepPct28d"`
+	RemPct28d              *float64 `json:"remPct28d"`
+	Headline               string   `json:"headline"`
+	WhatItMeans            string   `json:"whatItMeans"`
+	WhatToTry              string   `json:"whatToTry"`
+}
+
+// SessionMonthSummary rolls up sessions by calendar month.
+type SessionMonthSummary struct {
+	Month         string         `json:"month"`
+	Sessions      int            `json:"sessions"`
+	TotalMin      *float64       `json:"totalMin"`
+	TotalStrain   *float64       `json:"totalStrain"`
+	TotalCalories *float64       `json:"totalCalories"`
+	ByType        map[string]int `json:"byType"`
+}
+
+// IsValidPreset reports whether preset is one of the supported analysis presets.
+func IsValidPreset(preset string) bool {
+	_, ok := presetTitles[strings.ToLower(strings.TrimSpace(preset))]
+	return ok
+}
+
 // Dossier is the compact, strictly grounded input sent to the model.
 type Dossier struct {
-	GeneratedAt   string        `json:"generatedAt"`
-	WindowDays    int           `json:"windowDays"`
-	DataQuality   string        `json:"dataQuality"`
-	ACWR          any           `json:"acwr"`
-	Anomalies     any           `json:"anomalies"`
-	Correlations  any           `json:"correlations"`
-	WorkoutImpact any           `json:"workoutImpacts"`
-	Sleep         any           `json:"sleepArchitecture"`
-	RawTelemetry  any           `json:"rawTelemetry"`
-	RecentDays    []DossierDay  `json:"recentDays"`
-	Seams         []DossierSeam `json:"provenanceSeams"`
+	GeneratedAt           string                 `json:"generatedAt"`
+	WindowDays            int                    `json:"windowDays"`
+	DataQuality           string                 `json:"dataQuality"`
+	ACWR                  any                    `json:"acwr"`
+	Anomalies             any                    `json:"anomalies"`
+	Correlations          any                    `json:"correlations"`
+	WorkoutImpact         any                    `json:"workoutImpacts"`
+	Sleep                 any                    `json:"sleepArchitecture"`
+	RawTelemetry          any                    `json:"rawTelemetry"`
+	RecentDays            []DossierDay           `json:"recentDays"`
+	Seams                 []DossierSeam          `json:"provenanceSeams"`
+	WeeklyCohorts         []WeeklyCohort         `json:"weeklyCohorts"`
+	MonthlyCohorts        []MonthlyCohort        `json:"monthlyCohorts"`
+	AllSeams              []DossierSeam          `json:"allSeams"`
+	Regimes               []RegimeSummary        `json:"regimes"`
+	Autonomic             AutonomicSummary       `json:"autonomic"`
+	SleepRegularity       SleepRegularitySummary `json:"sleepRegularity"`
+	LoadAnalysis          LoadAnalysis           `json:"loadAnalysis"`
+	AllostaticLoad        AllostaticLoad         `json:"allostaticLoad"`
+	Slopes                []SlopeResult          `json:"slopes"`
+	PeriodComparison      PeriodComparison       `json:"periodComparison"`
+	SessionSummaryByMonth []SessionMonthSummary  `json:"sessionSummaryByMonth"`
+	Annotations           []model.Annotation     `json:"annotations"`
 }
 
 // DossierDay is one compact daily row.
 type DossierDay struct {
-	Date       string   `json:"date"`
-	Source     string   `json:"source"`
-	Imported   bool     `json:"imported"`
-	Readiness  *float64 `json:"readiness"`
-	RMSSD      *float64 `json:"rmssd"`
-	RHR        *float64 `json:"rhr"`
-	Strain     *float64 `json:"strain"`
-	TSTMin     *float64 `json:"tstMin"`
-	Efficiency *float64 `json:"efficiency"`
-	RespRate   *float64 `json:"respRate"`
+	Date         string   `json:"date"`
+	Source       string   `json:"source"`
+	DeviceFamily string   `json:"deviceFamily,omitempty"`
+	AlgoVersion  int64    `json:"algoVersion,omitempty"`
+	Imported     bool     `json:"imported"`
+	Readiness    *float64 `json:"readiness"`
+	RMSSD        *float64 `json:"rmssd"`
+	RHR          *float64 `json:"rhr"`
+	Strain       *float64 `json:"strain"`
+	TSTMin       *float64 `json:"tstMin"`
+	Efficiency   *float64 `json:"efficiency"`
+	RespRate     *float64 `json:"respRate"`
 }
 
 // DossierSeam marks a provenance change.
 type DossierSeam struct {
-	Date       string `json:"date"`
-	FromSource string `json:"fromSource"`
-	ToSource   string `json:"toSource"`
-	FromAlgo   int64  `json:"fromAlgo"`
-	ToAlgo     int64  `json:"toAlgo"`
+	Date             string `json:"date"`
+	FromSource       string `json:"fromSource"`
+	ToSource         string `json:"toSource"`
+	FromAlgo         int64  `json:"fromAlgo"`
+	ToAlgo           int64  `json:"toAlgo"`
+	FromDeviceFamily string `json:"fromDeviceFamily,omitempty"`
+	ToDeviceFamily   string `json:"toDeviceFamily,omitempty"`
 }
 
 // BuildDossier compacts the deterministic result and the most recent daily
-// rows, capped at min(windowDays, 30).
+// rows (last 14 days for immediate context) while carrying full-window
+// longitudinal cohorts, regimes, seams and annotations.
 func BuildDossier(res *DeterministicResult, days []model.DayPoint) Dossier {
-	recent := 30
+	if res == nil {
+		res = Compute(Input{Days: days, WindowDays: len(days)})
+	}
+	recent := 14
 	if res.WindowDays > 0 && res.WindowDays < recent {
 		recent = res.WindowDays
 	}
-	start := 0
-	if len(days) > recent {
-		start = len(days) - recent
+	if recent > len(days) {
+		recent = len(days)
 	}
+	start := len(days) - recent
+	if start < 0 {
+		start = 0
+	}
+	// Full-window view used for seams, regimes and cohorts.
+	windowStart := 0
+	if res.WindowDays > 0 && res.WindowDays < len(days) {
+		windowStart = len(days) - res.WindowDays
+	}
+	view := days[windowStart:]
 	d := Dossier{
 		GeneratedAt: res.GeneratedAt, WindowDays: res.WindowDays,
 		DataQuality: res.DataQualityNote, ACWR: res.ACWR, Anomalies: res.Anomalies,
 		Correlations: res.Correlations, WorkoutImpact: res.WorkoutImpacts,
 		Sleep: res.SleepArchitecture, RawTelemetry: res.RawTelemetryInsights,
-		RecentDays: []DossierDay{}, Seams: []DossierSeam{},
+		RecentDays: []DossierDay{}, Seams: []DossierSeam{}, AllSeams: []DossierSeam{},
+		WeeklyCohorts: []WeeklyCohort{}, MonthlyCohorts: []MonthlyCohort{},
+		Regimes: []RegimeSummary{}, Slopes: []SlopeResult{},
+		SessionSummaryByMonth: []SessionMonthSummary{}, Annotations: []model.Annotation{},
+		Autonomic: res.Autonomic, LoadAnalysis: res.LoadAnalysis,
+		AllostaticLoad: res.AllostaticLoad, PeriodComparison: res.Longitudinal.PeriodComparison,
 	}
+	if res.sessions != nil {
+		d.LoadAnalysis = computeLoadAnalysis(days, view, res.sessions, res.tzOffsetMin)
+	}
+	sa := res.SleepArchitecture
+	d.SleepRegularity = SleepRegularitySummary{
+		IntervalSRI: sa.IntervalSRI, SRI: sa.IntervalSRI, SRIPairs: sa.SRIPairs,
+		SRIMethod: sa.SRIMethod, IntervalSRI28d: sa.IntervalSRI28d,
+		SocialJetlagMin: sa.SocialJetlagMin, OnsetSdMin: sa.OnsetSdMin, OffsetSdMin: sa.OffsetSdMin,
+		ConsistencyScore: sa.ConsistencyScore, ConsistencyDays: sa.ConsistencyDays,
+		ConsistencyCoveragePct: sa.ConsistencyCoveragePct, GrossDebt7dMin: sa.GrossDebt7dMin,
+		NetBalance14dMin: sa.NetBalance14dMin, NetBalance28dMin: sa.NetBalance28dMin,
+		SleepNeedMin: sa.SleepNeedMin, SleepNeedSource: sa.SleepNeedSource,
+		DeepPct28d: sa.DeepPct28d, RemPct28d: sa.RemPct28d,
+		Headline: sa.Headline, WhatItMeans: sa.WhatItMeans, WhatToTry: sa.WhatToTry,
+	}
+	// Every provenance seam across the full requested window.
 	var prev *model.DayPoint
-	for i := start; i < len(days); i++ {
+	for i := windowStart; i < len(days); i++ {
 		dp := days[i]
-		if prev != nil && (prev.Source != dp.Source || prev.AlgoVersion != dp.AlgoVersion) {
-			d.Seams = append(d.Seams, DossierSeam{
+		if prev != nil && (prev.Source != dp.Source || prev.AlgoVersion != dp.AlgoVersion || prev.DeviceFamily != dp.DeviceFamily) {
+			seam := DossierSeam{
 				Date: dp.Date, FromSource: prev.Source, ToSource: dp.Source,
 				FromAlgo: prev.AlgoVersion, ToAlgo: dp.AlgoVersion,
-			})
+				FromDeviceFamily: prev.DeviceFamily, ToDeviceFamily: dp.DeviceFamily,
+			}
+			d.Seams = append(d.Seams, seam)
+			d.AllSeams = append(d.AllSeams, seam)
 		}
 		p := dp
 		prev = &p
+	}
+	d.WeeklyCohorts = computeWeeklyCohorts(days, view, res.sessions, res.tzOffsetMin)
+	if len(d.WeeklyCohorts) > 104 {
+		d.WeeklyCohorts = d.WeeklyCohorts[len(d.WeeklyCohorts)-104:]
+	}
+	d.MonthlyCohorts = computeMonthlyCohorts(days, view, res.sessions, res.tzOffsetMin)
+	d.Regimes = computeRegimeSummaries(view)
+	d.Slopes = computeSlopes(view)
+	if d.Regimes == nil {
+		d.Regimes = []RegimeSummary{}
+	}
+	if d.Slopes == nil {
+		d.Slopes = []SlopeResult{}
+	}
+	d.SessionSummaryByMonth = sessionSummaryByMonth(res.sessions, res.tzOffsetMin)
+	if res.annotations != nil {
+		d.Annotations = append(d.Annotations, res.annotations...)
+	}
+	for i := start; i < len(days); i++ {
+		dp := days[i]
 		d.RecentDays = append(d.RecentDays, DossierDay{
-			Date: dp.Date, Source: dp.Source, Imported: dp.Imported,
+			Date: dp.Date, Source: dp.Source, DeviceFamily: dp.DeviceFamily,
+			AlgoVersion: dp.AlgoVersion, Imported: dp.Imported,
 			Readiness: dp.Get("readiness"), RMSSD: dp.Get("rmssd"), RHR: dp.Get("rhr"),
 			Strain: dp.Get("strain"), TSTMin: dp.Get("tst_min"),
 			Efficiency: dp.Get("efficiency"), RespRate: dp.Get("resp_rate"),
 		})
 	}
 	return d
+}
+
+func sessionSummaryByMonth(sessions []model.Session, tzOffsetMin int) []SessionMonthSummary {
+	type acc struct {
+		n           int
+		min, strain float64
+		cal         float64
+		hasMin      bool
+		hasStrain   bool
+		hasCal      bool
+		byType      map[string]int
+	}
+	groups := map[string]*acc{}
+	var months []string
+	for _, s := range sessions {
+		date := utcDateFromUnix(s.StartTs, tzOffsetMin)
+		if len(date) < 7 {
+			continue
+		}
+		month := date[:7]
+		a := groups[month]
+		if a == nil {
+			a = &acc{byType: map[string]int{}}
+			groups[month] = a
+			months = append(months, month)
+		}
+		a.n++
+		a.byType[s.Type]++
+		if s.DurationMin != nil {
+			a.min += *s.DurationMin
+			a.hasMin = true
+		}
+		if s.Strain != nil {
+			a.strain += *s.Strain
+			a.hasStrain = true
+		}
+		if s.Calories != nil {
+			a.cal += *s.Calories
+			a.hasCal = true
+		}
+	}
+	sort.Strings(months)
+	out := make([]SessionMonthSummary, 0, len(months))
+	for _, m := range months {
+		a := groups[m]
+		row := SessionMonthSummary{Month: m, Sessions: a.n, ByType: a.byType}
+		if a.hasMin {
+			row.TotalMin = ptr(a.min)
+		}
+		if a.hasStrain {
+			row.TotalStrain = ptr(a.strain)
+		}
+		if a.hasCal {
+			row.TotalCalories = ptr(a.cal)
+		}
+		out = append(out, row)
+	}
+	return out
 }
 
 // GenerateReport runs the configured provider and persists the report.
@@ -406,6 +600,8 @@ func (s *AIService) GenerateReport(ctx context.Context, preset string, windowDay
 		Summary:     firstParagraph(text),
 		Tokens:      tokens,
 		LatencyMs:   latency,
+		Question:    strings.TrimSpace(question),
+		SnapshotID:  s.store.LatestSnapshotID(ctx),
 	}
 	if err := s.store.SaveAIReport(ctx, *report); err != nil {
 		return report, err

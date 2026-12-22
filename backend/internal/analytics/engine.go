@@ -261,7 +261,7 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 
 	stageTables := []string{
 		"stage_daily", "stage_day_results", "stage_sessions",
-		"stage_battery", "stage_events", "stage_metric_series",
+		"stage_battery", "stage_events", "stage_metric_series", "stage_domain_rows",
 	}
 	defer func() {
 		cctx := context.WithoutCancel(ctx)
@@ -277,7 +277,10 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 		readiness DOUBLE, rmssd DOUBLE, rhr DOUBLE, strain DOUBLE, tst_min DOUBLE,
 		efficiency DOUBLE, resp_rate DOUBLE, spo2 DOUBLE, calories_total DOUBLE,
 		rem_min DOUBLE, deep_min DOUBLE, light_min DOUBLE, stress DOUBLE, sdnn DOUBLE,
-		ln_rmssd DOUBLE, skin_temp_adc DOUBLE, sleep_need_min DOUBLE)`); err != nil {
+		ln_rmssd DOUBLE, skin_temp_adc DOUBLE, sleep_need_min DOUBLE,
+		midsleep_sec DOUBLE, sleep_onset_sec DOUBLE, sleep_offset_sec DOUBLE,
+		hrv_cv DOUBLE, prsa_dc DOUBLE, dip_pct DOUBLE, brv_cv DOUBLE, skin_temp_z DOUBLE,
+		trimp DOUBLE, steps DOUBLE, active_min DOUBLE, awakenings DOUBLE, worn_min DOUBLE)`); err != nil {
 		return err
 	}
 	if len(days) > 0 {
@@ -292,6 +295,11 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 					metaFloat(d.Get("rem_min")), metaFloat(d.Get("deep_min")), metaFloat(d.Get("light_min")),
 					metaFloat(d.Get("stress")), metaFloat(d.Get("sdnn")), metaFloat(d.Get("ln_rmssd")),
 					metaFloat(d.Get("skin_temp_adc")), metaFloat(d.Get("sleep_need_min")),
+					metaFloat(d.Get("midsleep_sec")), metaFloat(d.Get("sleep_onset_sec")), metaFloat(d.Get("sleep_offset_sec")),
+					metaFloat(d.Get("hrv_cv")), metaFloat(d.Get("prsa_dc")), metaFloat(d.Get("dip_pct")),
+					metaFloat(d.Get("brv_cv")), metaFloat(d.Get("skin_temp_z")), metaFloat(d.Get("trimp")),
+					metaFloat(d.Get("steps")), metaFloat(d.Get("active_min")), metaFloat(d.Get("awakenings")),
+					metaFloat(d.Get("worn_min")),
 				}
 				if err := app.AppendRow(vals...); err != nil {
 					return err
@@ -332,18 +340,21 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 	if err := e.createMetaStage(ctx, "stage_sessions", `CREATE TABLE stage_sessions (
 		id TEXT, date TEXT, start_ts_ms BIGINT, end_ts_ms BIGINT, type TEXT, status TEXT,
 		duration_min DOUBLE, strain DOUBLE, calories DOUBLE, max_hr DOUBLE, avg_hr DOUBLE,
-		source TEXT, device_family TEXT)`); err != nil {
+		source TEXT, device_family TEXT,
+		zone_min_json TEXT, steps BIGINT, cadence_spm BIGINT, hrr_bpm DOUBLE, vo2max_estimate DOUBLE, rpe DOUBLE)`); err != nil {
 		return err
 	}
 	if err := e.appendMetaQuery(ctx, st, "stage_sessions",
 		`SELECT id, date(start_ts,'unixepoch') AS date, start_ts*1000, end_ts*1000, type, status,
-			duration_min, strain, calories, max_hr, avg_hr, source, device_family FROM sessions`,
+			duration_min, strain, calories, max_hr, avg_hr, source, device_family,
+			zone_min_json, steps, cadence_spm, hrr_bpm, vo2max_estimate, rpe FROM sessions`,
 		func(rows *sql.Rows) ([]driver.Value, error) {
-			var id, date, typ, status, source, deviceFamily sql.NullString
-			var startMs, endMs sql.NullInt64
-			var dur, strain, calories, maxHR, avgHR sql.NullFloat64
+			var id, date, typ, status, source, deviceFamily, zoneMinJSON sql.NullString
+			var startMs, endMs, steps, cadence sql.NullInt64
+			var dur, strain, calories, maxHR, avgHR, hrr, vo2max, rpe sql.NullFloat64
 			if err := rows.Scan(&id, &date, &startMs, &endMs, &typ, &status,
-				&dur, &strain, &calories, &maxHR, &avgHR, &source, &deviceFamily); err != nil {
+				&dur, &strain, &calories, &maxHR, &avgHR, &source, &deviceFamily,
+				&zoneMinJSON, &steps, &cadence, &hrr, &vo2max, &rpe); err != nil {
 				return nil, err
 			}
 			return []driver.Value{
@@ -351,6 +362,8 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 				metaNullString(typ), metaNullString(status), metaNullFloat64(dur), metaNullFloat64(strain),
 				metaNullFloat64(calories), metaNullFloat64(maxHR), metaNullFloat64(avgHR),
 				metaNullString(source), metaNullString(deviceFamily),
+				metaNullString(zoneMinJSON), metaNullInt64(steps), metaNullInt64(cadence),
+				metaNullFloat64(hrr), metaNullFloat64(vo2max), metaNullFloat64(rpe),
 			}, nil
 		}); err != nil {
 		return err
@@ -416,6 +429,25 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 		return err
 	}
 
+	if err := e.createMetaStage(ctx, "stage_domain_rows", `CREATE TABLE stage_domain_rows (
+		table_name TEXT, row_key TEXT, snapshot_id TEXT, payload_json TEXT)`); err != nil {
+		return err
+	}
+	if err := e.appendMetaQuery(ctx, st, "stage_domain_rows",
+		`SELECT table_name,row_key,COALESCE(snapshot_id,''),payload_json FROM domain_rows`,
+		func(rows *sql.Rows) ([]driver.Value, error) {
+			var tableName, rowKey, snapshotID, payload sql.NullString
+			if err := rows.Scan(&tableName, &rowKey, &snapshotID, &payload); err != nil {
+				return nil, err
+			}
+			return []driver.Value{
+				metaNullString(tableName), metaNullString(rowKey),
+				metaNullString(snapshotID), metaNullString(payload),
+			}, nil
+		}); err != nil {
+		return err
+	}
+
 	tx, err := e.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -430,6 +462,7 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 		{"stage_battery", "band_battery"},
 		{"stage_events", "band_events"},
 		{"stage_metric_series", "metric_series"},
+		{"stage_domain_rows", "domain_rows"},
 	}
 	for _, s := range swaps {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+s.target); err != nil {
@@ -527,7 +560,7 @@ type ColumnInfo struct {
 }
 
 var workbenchViews = []string{"onehz", "rr", "one_min"}
-var workbenchTables = []string{"daily_metrics", "day_results", "sessions", "band_battery", "band_events", "metric_series"}
+var workbenchTables = []string{"daily_metrics", "day_results", "sessions", "band_battery", "band_events", "metric_series", "domain_rows"}
 
 // Schema returns the Workbench table list plus curated presets.
 func (e *Engine) Schema(ctx context.Context) ([]TableInfo, error) {
@@ -763,7 +796,7 @@ type Preset struct {
 	SQL         string `json:"sql"`
 }
 
-// Presets returns six ergonomic starter queries.
+// Presets returns the curated Workbench starter queries.
 func Presets() []Preset {
 	return []Preset{
 		{
@@ -835,6 +868,75 @@ SELECT 'event' AS kind, to_timestamp(ts_ms/1000.0) AS ts,
 FROM band_events
 ORDER BY ts DESC
 LIMIT 100`,
+		},
+		{
+			ID: "monthly_cohorts", Title: "Monthly cohorts (HRV, RHR, sleep, strain)",
+			Description: "Month-by-month averages for HRV, resting HR, sleep, efficiency and strain.",
+			SQL: `SELECT substr(date,1,7) AS month,
+       count(*) AS days,
+       round(avg(ln_rmssd),2) AS avg_ln_rmssd,
+       round(avg(rmssd),1) AS avg_rmssd,
+       round(avg(rhr),1) AS avg_rhr,
+       round(avg(tst_min),1) AS avg_tst_min,
+       round(avg(efficiency),1) AS avg_efficiency,
+       round(avg(strain),1) AS avg_strain,
+       round(avg(midsleep_sec)/60.0,1) AS avg_midsleep_hm
+FROM daily_metrics
+GROUP BY 1
+ORDER BY 1`,
+		},
+		{
+			ID: "sleep_regularity", Title: "Bedtime, midsleep & weekend shift",
+			Description: "Compare weekday and weekend bedtime, midsleep, wake time and sleep duration.",
+			SQL: `WITH d AS (
+  SELECT date, midsleep_sec, sleep_onset_sec, sleep_offset_sec, tst_min,
+         CASE WHEN dayofweek(CAST(date AS DATE)) IN (0,6) THEN 'weekend' ELSE 'weekday' END AS day_type
+  FROM daily_metrics
+  WHERE midsleep_sec IS NOT NULL
+)
+SELECT day_type, count(*) AS days,
+       round(avg(sleep_onset_sec)/60.0,1) AS onset_min_local,
+       round(avg(midsleep_sec)/60.0,1) AS midsleep_min_local,
+       round(avg(sleep_offset_sec)/60.0,1) AS offset_min_local,
+       round(avg(tst_min),1) AS avg_tst_min
+FROM d
+GROUP BY 1
+ORDER BY 1`,
+		},
+		{
+			ID: "provenance_regimes", Title: "Compare provenance regimes (WHOOP vs native)",
+			Description: "Compare daily metric averages by source, import flag and device family.",
+			SQL: `SELECT source, imported, device_family,
+       count(*) AS days,
+       round(avg(readiness),1) AS avg_readiness,
+       round(avg(rmssd),1) AS avg_rmssd,
+       round(avg(ln_rmssd),2) AS avg_ln_rmssd,
+       round(avg(rhr),1) AS avg_rhr,
+       round(avg(tst_min),1) AS avg_tst_min,
+       round(avg(strain),1) AS avg_strain
+FROM daily_metrics
+GROUP BY 1,2,3
+ORDER BY days DESC`,
+		},
+		{
+			ID: "weekly_training_load", Title: "Weekly training volume & strain progression",
+			Description: "Weekly training minutes, sessions, strain and step volume.",
+			SQL: `WITH s AS (
+  SELECT date, count(*) AS sessions, sum(duration_min) AS total_min
+  FROM sessions
+  GROUP BY 1
+)
+SELECT cast(date_trunc('week', CAST(d.date AS DATE)) AS VARCHAR) AS week_start,
+       count(DISTINCT d.date) AS days,
+       round(avg(d.strain),1) AS avg_day_strain,
+       round(sum(d.trimp),1) AS total_trimp,
+       round(sum(s.total_min),0) AS total_min,
+       sum(COALESCE(s.sessions,0)) AS sessions,
+       round(avg(d.steps),0) AS avg_steps
+FROM daily_metrics d
+LEFT JOIN s ON s.date = d.date
+GROUP BY 1
+ORDER BY 1`,
 		},
 	}
 }

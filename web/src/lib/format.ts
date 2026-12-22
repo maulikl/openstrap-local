@@ -100,6 +100,32 @@ export function fmtClock(tsMs: number | null | undefined): string {
   return new Date(tsMs).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 }
 
+/**
+ * Format local seconds-since-midnight (0..86399) as a 12-hour clock time,
+ * e.g. 82800 -> "11:15 PM", 24300 -> "6:45 AM". Null-safe.
+ */
+export function fmtClockSec(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return DASH;
+  let s = Math.round(sec) % 86400;
+  if (s < 0) s += 86400;
+  const hours24 = Math.floor(s / 3600);
+  const minutes = Math.floor((s % 3600) / 60);
+  const suffix = hours24 >= 12 ? 'PM' : 'AM';
+  const hours12 = hours24 % 12 === 0 ? 12 : hours24 % 12;
+  return `${hours12}:${String(minutes).padStart(2, '0')} ${suffix}`;
+}
+
+/** Format a signed duration in minutes (social jetlag / sleep balance). */
+export function fmtSignedMin(min: number | null | undefined, digits = 0): string {
+  if (min === null || min === undefined || !Number.isFinite(min)) return DASH;
+  const abs = Math.abs(min).toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  const sign = min > 0 ? '+' : min < 0 ? '−' : '±';
+  return `${sign}${abs} min`;
+}
+
 export function fmtDateTime(tsMs: number | null | undefined): string {
   if (tsMs === null || tsMs === undefined || !Number.isFinite(tsMs)) return DASH;
   return new Date(tsMs).toLocaleString('en-US', {

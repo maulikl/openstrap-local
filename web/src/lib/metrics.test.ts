@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { METRICS, TREND_METRICS, metricDisplayValue, metricColor, readinessZone } from './metrics';
+import {
+  METRICS,
+  METRIC_GROUPS,
+  METRIC_GROUP_ORDER,
+  TREND_METRICS,
+  metricDisplayValue,
+  metricColor,
+  readinessZone,
+} from './metrics';
 import { dayValue, toFiniteNumber } from './types';
 
 describe('metric display transforms', () => {
@@ -29,6 +37,40 @@ describe('metric display transforms', () => {
     expect(readinessZone(80)).toMatchObject({ tone: 'good', label: 'Primed' });
     expect(readinessZone(50)).toMatchObject({ tone: 'warn', label: 'Moderate' });
     expect(readinessZone(20)).toMatchObject({ tone: 'bad', label: 'Under-recovered' });
+  });
+
+  it('covers all 30 backend extended trend metrics across four domain groups', () => {
+    expect(TREND_METRICS).toHaveLength(30);
+    expect(new Set(TREND_METRICS).size).toBe(30);
+    expect(METRIC_GROUP_ORDER).toEqual([
+      'Autonomic & HRV',
+      'Sleep & Circadian',
+      'Load & Fitness',
+      'Native Gen5 Telemetry',
+    ]);
+    const grouped = METRIC_GROUPS.flatMap((g) => g.keys);
+    expect(grouped).toHaveLength(30);
+    expect(new Set(grouped)).toEqual(new Set(TREND_METRICS));
+    for (const key of TREND_METRICS) {
+      const meta = METRICS[key];
+      expect(meta.key).toBe(key);
+      expect(meta.label.length).toBeGreaterThan(0);
+      expect(meta.description.length).toBeGreaterThan(0);
+      expect(['up', 'down', 'neutral']).toContain(meta.betterDirection);
+      expect(meta.color).toMatch(/^#[0-9A-F]{6}$/i);
+      expect(METRIC_GROUP_ORDER).toContain(meta.group);
+    }
+  });
+
+  it('marks clock metrics and native-only telemetry honestly', () => {
+    expect(METRICS.sleep_onset_sec.format).toBe('clock');
+    expect(METRICS.sleep_offset_sec.format).toBe('clock');
+    expect(METRICS.midsleep_sec.format).toBe('clock');
+    expect(METRICS.dip_pct.nativeOnly).toBe(true);
+    expect(METRICS.prsa_dc.nativeOnly).toBe(true);
+    expect(METRICS.skin_temp_z.nativeOnly).toBe(true);
+    expect(METRICS.readiness.nativeOnly).toBeUndefined();
+    expect(METRICS.rem_min.display?.(120)).toBe(2);
   });
 });
 

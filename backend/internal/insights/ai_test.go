@@ -394,14 +394,14 @@ func TestBuildDossierWindowClamping(t *testing.T) {
 		t.Fatalf("DataQuality mismatch: %q vs %q", d7.DataQuality, res7.DataQualityNote)
 	}
 
-	// BuildDossier caps recent days at 30 regardless of windowDays.
+	// BuildDossier carries the last 14 recent days regardless of windowDays.
 	resLarge := Compute(Input{Days: days, WindowDays: 3650, Now: time.Date(2026, 2, 10, 0, 0, 0, 0, time.UTC)})
 	dLarge := BuildDossier(resLarge, days)
-	if len(dLarge.RecentDays) != 30 {
-		t.Fatalf("large dossier recentDays = %d, want 30", len(dLarge.RecentDays))
+	if len(dLarge.RecentDays) != 14 {
+		t.Fatalf("large dossier recentDays = %d, want 14", len(dLarge.RecentDays))
 	}
-	if dLarge.RecentDays[0].Date != dates[10] || dLarge.RecentDays[29].Date != dates[39] {
-		t.Fatalf("large recent range = %s..%s", dLarge.RecentDays[0].Date, dLarge.RecentDays[29].Date)
+	if dLarge.RecentDays[0].Date != dates[26] || dLarge.RecentDays[13].Date != dates[39] {
+		t.Fatalf("large recent range = %s..%s", dLarge.RecentDays[0].Date, dLarge.RecentDays[13].Date)
 	}
 	if len(dLarge.Seams) != 1 || dLarge.Seams[0].Date != dates[35] {
 		t.Fatalf("large seams = %+v", dLarge.Seams)
@@ -476,11 +476,11 @@ func TestGenerateReportAndWindowClamping(t *testing.T) {
 		t.Fatalf("custom question missing from prompt: %q", userBig)
 	}
 	dBig := extractDossier(t, userBig)
-	if dBig.WindowDays != 3650 || len(dBig.RecentDays) != 30 {
+	if dBig.WindowDays != 3650 || len(dBig.RecentDays) != 14 {
 		t.Fatalf("clamped dossier windowDays=%d recent=%d", dBig.WindowDays, len(dBig.RecentDays))
 	}
-	if dBig.RecentDays[0].Date != dates[10] || dBig.RecentDays[29].Date != dates[39] {
-		t.Fatalf("clamped dossier recent range = %s..%s", dBig.RecentDays[0].Date, dBig.RecentDays[29].Date)
+	if dBig.RecentDays[0].Date != dates[26] || dBig.RecentDays[13].Date != dates[39] {
+		t.Fatalf("clamped dossier recent range = %s..%s", dBig.RecentDays[0].Date, dBig.RecentDays[13].Date)
 	}
 	stored, err = st.ListAIReports(ctx)
 	if err != nil || len(stored) != 2 {

@@ -1,6 +1,7 @@
 import { Fragment, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Archive,
   BatteryMedium,
   Check,
@@ -16,7 +17,14 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { UploadPanel } from '../components/UploadPanel';
-import { useStatus, useUploads, useScanInbox } from '../lib/hooks';
+import {
+  useCohorts,
+  useDeterministicInsights,
+  useDomain,
+  useScanInbox,
+  useStatus,
+  useUploads,
+} from '../lib/hooks';
 import { ErrorState, Pill, Skeleton } from '../components/ui';
 import { useToast } from '../components/Toast';
 import {
@@ -26,9 +34,10 @@ import {
   fmtDateTime,
   fmtNumber,
   fmtRelative,
+  prettyKey,
   titleCase,
 } from '../lib/format';
-import type { UploadRun } from '../lib/types';
+import type { RegimeSummary, UploadDiff, UploadRun } from '../lib/types';
 
 function StorageCard({
   label,
@@ -116,6 +125,240 @@ async function writeClipboard(text: string): Promise<void> {
   if (!ok) throw new Error('Clipboard is unavailable in this browser');
 }
 
+function LatestUploadChangelog({ upload, diff }: { upload: UploadRun; diff: UploadDiff }) {
+  const dayWord = diff.newDays === 1 ? 'day' : 'days';
+  const updatedWord = diff.updatedDays === 1 ? 'day' : 'days';
+  const sessionWord = diff.newSessions === 1 ? 'session' : 'sessions';
+  const tiles = [
+    { label: 'New days', value: `+${fmtCount(diff.newDays)} new ${dayWord}`, color: '#10B981' },
+    {
+      label: 'New date span',
+      value: diff.newDaysMin && diff.newDaysMax ? `${diff.newDaysMin} → ${diff.newDaysMax}` : DASH,
+      color: '#22D3EE',
+    },
+    { label: 'Updated days', value: `+${fmtCount(diff.updatedDays)} updated ${updatedWord}`, color: '#F59E0B' },
+    { label: 'New sessions', value: `+${fmtCount(diff.newSessions)} ${sessionWord}`, color: '#A78BFA' },
+    { label: 'New 1 Hz rows', value: `+${fmtCount(diff.newOneHzRows)}`, color: '#2DD4BF' },
+    { label: 'New RR rows', value: `+${fmtCount(diff.newRRRows)}`, color: '#FB7185' },
+  ];
+  return (
+    <section className="surface overflow-hidden">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line px-4 py-3">
+        <div className="flex items-start gap-2.5">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-emerald/25 bg-emerald/10 text-emerald">
+            <Activity size={14} />
+          </span>
+          <div>
+            <p className="label">Upload changelog</p>
+            <h2 className="mt-0.5 text-[13px] font-semibold text-ink">Latest Upload Changelog</h2>
+            <p className="mt-0.5 break-all font-mono text-[9.5px] text-faint">
+              {upload.filename}
+              {upload.createdAt ? ` · ${fmtRelative(upload.createdAt)}` : ''}
+            </p>
+          </div>
+        </div>
+        <Pill color="#10B981">DIFF VS PREVIOUS SNAPSHOT</Pill>
+      </div>
+      <div className="p-4">
+        <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line sm:grid-cols-3 xl:grid-cols-6">
+          {tiles.map((t) => (
+            <div key={t.label} className="bg-[#0B0F16] px-3 py-2.5">
+              <p className="text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">{t.label}</p>
+              <p className="tnum mt-0.5 truncate font-mono text-[11.5px]" style={{ color: t.color }} title={t.value}>
+                {t.value}
+              </p>
+            </div>
+          ))}
+        </div>
+        <div className="mt-3 flex flex-wrap items-start gap-x-4 gap-y-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <span className="text-[9.5px] font-medium uppercase tracking-[0.08em] text-faint">New seams</span>
+            {diff.newSeams?.length ? (
+              diff.newSeams.map((seam) => (
+                <Pill key={seam} color="#F59E0B" className="max-w-full !whitespace-normal !leading-relaxed text-left">
+                  <AlertTriangle size={10} className="shrink-0" /> {seam}
+                </Pill>
+              ))
+            ) : (
+              <span className="text-[10px] text-muted">No new provenance seams in this upload.</span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[9.5px] text-faint">
+            <span>total after: {fmtCount(diff.totalDaysAfter)} days</span>
+            <span>· {fmtCount(diff.totalSessionsAfter)} sessions</span>
+            {diff.previousSnapshotId ? <span>· prev snapshot {diff.previousSnapshotId}</span> : null}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const DOMAIN_TABLE_LABELS: Record<string, string> = {
+  journal: 'Journal',
+  journal_metric: 'Journal metrics',
+  food: 'Food',
+  food_entry: 'Food entries',
+  meds: 'Medications',
+  med_dose: 'Medication doses',
+  labs: 'Labs',
+  lab_result: 'Lab results',
+  workout_route: 'Workout routes',
+  ecg_reading: 'ECG readings',
+};
+
+function ProvenanceDomainSection() {
+  const cohortsQuery = useCohorts('month');
+  const insightsQuery = useDeterministicInsights('all');
+  const domainQuery = useDomain({ limit: 100 });
+
+  const cohortsRegimes = cohortsQuery.data?.regimes ?? [];
+  const regimes: RegimeSummary[] =
+    cohortsRegimes.length > 0 ? cohortsRegimes : insightsQuery.data?.longitudinal?.regimes ?? [];
+  const regimesLoading = (cohortsQuery.isLoading && !cohortsQuery.data) && (insightsQuery.isLoading && !insightsQuery.data);
+  const regimesError = cohortsQuery.isError && insightsQuery.isError ? cohortsQuery.error : null;
+
+  const domainCounts = Object.entries(domainQuery.data?.counts ?? {})
+    .filter(([, n]) => n > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const domainTotal = domainCounts.reduce((acc, [, n]) => acc + n, 0);
+
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <p className="label">Data inventory</p>
+          <h2 className="mt-0.5 text-[13px] font-semibold text-ink">Provenance Regimes &amp; Domain Data</h2>
+        </div>
+        <Pill color="#22D3EE">SAME-SENSOR BASELINES · DOMAIN_ROWS</Pill>
+      </div>
+
+      <div className="grid gap-4 xl:grid-cols-2">
+        <section className="surface overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+            <div className="flex items-center gap-1.5">
+              <Activity size={13} className="text-violet" />
+              <h3 className="text-[12px] font-semibold text-ink">Provenance regimes</h3>
+              <span className="rounded border border-line bg-raised px-1.5 py-px font-mono text-[9px] text-faint">
+                {regimes.length}
+              </span>
+            </div>
+            <span className="text-[9.5px] text-faint">source / device / algorithm</span>
+          </div>
+          <div className="p-4">
+            {regimesLoading ? (
+              <div className="space-y-2">
+                {[0, 1].map((i) => (
+                  <Skeleton key={i} className="h-20 rounded-xl" />
+                ))}
+              </div>
+            ) : regimesError ? (
+              <ErrorState
+                title="Could not load provenance regimes"
+                error={regimesError}
+                onRetry={() => {
+                  void cohortsQuery.refetch();
+                  void insightsQuery.refetch();
+                }}
+              />
+            ) : regimes.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-line px-3 py-6 text-center text-[10.5px] leading-relaxed text-muted">
+                No provenance regimes yet. Import history to see WHOOP-era exports and native Gen5 captures kept
+                separate.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {regimes.map((r, idx) => {
+                  const target = r.calibrationTarget > 0 ? r.calibrationTarget : 28;
+                  const pct = Math.max(0, Math.min(100, (r.days / target) * 100));
+                  const color = idx % 2 === 0 ? '#A78BFA' : '#2DD4BF';
+                  return (
+                    <div key={`${r.source}-${r.deviceFamily}-${r.algoVersion}-${idx}`} className="rounded-xl border border-line bg-[#0B0F16] p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-dim">
+                          <span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
+                          {r.source || 'unknown'} / {r.deviceFamily || 'unknown'} / v{r.algoVersion}
+                        </span>
+                        <Pill color={r.calibrating ? '#F59E0B' : '#10B981'} className="!text-[8.5px]">
+                          {r.calibrating ? `${r.days}/${target}d calibrating` : `${r.days}d calibrated`}
+                        </Pill>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 font-mono text-[9px] text-faint">
+                        <span>{fmtCount(r.days)} days</span>
+                        {r.from && r.to ? (
+                          <span>
+                            {r.from} → {r.to}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.05]">
+                        <span
+                          className="block h-full rounded-full"
+                          style={{ width: `${pct}%`, background: r.calibrating ? '#F59E0B' : color }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section className="surface overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+            <div className="flex items-center gap-1.5">
+              <Database size={13} className="text-cyan" />
+              <h3 className="text-[12px] font-semibold text-ink">Domain data</h3>
+              <span className="rounded border border-line bg-raised px-1.5 py-px font-mono text-[9px] text-faint">
+                {fmtCount(domainTotal)}
+              </span>
+            </div>
+            <span className="text-[9.5px] text-faint">journal · food · meds · labs</span>
+          </div>
+          <div className="p-4">
+            {domainQuery.isLoading ? (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {[0, 1, 2].map((i) => (
+                  <Skeleton key={i} className="h-16 rounded-xl" />
+                ))}
+              </div>
+            ) : domainQuery.isError ? (
+              <ErrorState
+                title="Could not load domain rows"
+                error={domainQuery.error}
+                onRetry={() => void domainQuery.refetch()}
+              />
+            ) : domainCounts.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-line px-3 py-6 text-center text-[10.5px] leading-relaxed text-muted">
+                No journal/domain rows in current exports yet
+              </p>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {domainCounts.map(([table, count]) => (
+                    <div key={table} className="rounded-xl border border-line bg-[#0B0F16] px-3 py-2.5">
+                      <p className="truncate text-[8.5px] font-medium uppercase tracking-[0.08em] text-faint" title={table}>
+                        {DOMAIN_TABLE_LABELS[table] ?? prettyKey(table)}
+                      </p>
+                      <p className="tnum mt-0.5 font-mono text-[13px] text-cyan">{fmtCount(count)}</p>
+                      <p className="truncate font-mono text-[8.5px] text-faint">{table}</p>
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-2.5 text-[9.5px] leading-relaxed text-faint">
+                  Optional domain rows mirrored from imported snapshots into the local meta store and `domain_rows`
+                  table. Missing domain tables stay empty — they are never synthesized.
+                </p>
+              </>
+            )}
+          </div>
+        </section>
+      </div>
+    </section>
+  );
+}
+
 export function DataManagerPage() {
   const statusQuery = useStatus();
   const uploadsQuery = useUploads();
@@ -128,6 +371,7 @@ export function DataManagerPage() {
   const storage = status?.storage;
   const counts = status?.counts;
   const uploads = uploadsQuery.data?.uploads ?? [];
+  const latestDiffUpload = uploads.find((u) => Boolean(u.diff));
 
   const copySha = async (sha: string, key: string) => {
     try {
@@ -397,6 +641,11 @@ export function DataManagerPage() {
         )}
       </section>
 
+      {/* Latest upload changelog */}
+      {latestDiffUpload?.diff ? (
+        <LatestUploadChangelog upload={latestDiffUpload} diff={latestDiffUpload.diff} />
+      ) : null}
+
       {/* Upload history */}
       <section className="surface overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
@@ -473,6 +722,31 @@ export function DataManagerPage() {
                             ) : null}
                           </div>
                           {u.duplicate ? <span className="text-[8.5px] text-amber">duplicate SHA-256</span> : null}
+                          {u.diff ? (
+                            <div className="mt-1 flex flex-wrap items-center gap-1">
+                              <span className="rounded-full border border-emerald/25 bg-emerald/10 px-1.5 py-[1px] font-mono text-[8.5px] text-emerald">
+                                +{u.diff.newDays} new {u.diff.newDays === 1 ? 'day' : 'days'}
+                              </span>
+                              {u.diff.newSessions > 0 ? (
+                                <span className="rounded-full border border-cyan/25 bg-cyan/10 px-1.5 py-[1px] font-mono text-[8.5px] text-cyan">
+                                  +{u.diff.newSessions} {u.diff.newSessions === 1 ? 'session' : 'sessions'}
+                                </span>
+                              ) : null}
+                              {u.diff.updatedDays > 0 ? (
+                                <span className="rounded-full border border-amber/25 bg-amber/10 px-1.5 py-[1px] font-mono text-[8.5px] text-amber">
+                                  +{u.diff.updatedDays} updated
+                                </span>
+                              ) : null}
+                              {u.diff.newSeams?.length ? (
+                                <span
+                                  className="rounded-full border border-amber/30 bg-amber/10 px-1.5 py-[1px] font-mono text-[8.5px] text-amber"
+                                  title={u.diff.newSeams.join('\n')}
+                                >
+                                  {u.diff.newSeams.length} seam{u.diff.newSeams.length === 1 ? '' : 's'}
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
                         </td>
                         <td className="max-w-[230px] px-3 py-2">
                           <Pill color={statusInfo.color}>{statusInfo.label}</Pill>
@@ -557,6 +831,8 @@ export function DataManagerPage() {
           </div>
         )}
       </section>
+
+      <ProvenanceDomainSection />
 
       <p className="text-[10px] text-faint">
         .db and .db.gz snapshots are hashed before ingest. Nothing is uploaded anywhere — the server only writes to local

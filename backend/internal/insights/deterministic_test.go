@@ -333,8 +333,8 @@ func TestDeterministicMultiWeekDataset(t *testing.T) {
 	if sa.ConsistencyScore == nil || *sa.ConsistencyScore < 0 || *sa.ConsistencyScore > 100 {
 		t.Fatalf("ConsistencyScore = %v", sa.ConsistencyScore)
 	}
-	if len(sa.Trend) != 30 {
-		t.Fatalf("sleep trend len = %d, want 30", len(sa.Trend))
+	if len(sa.Trend) != 45 {
+		t.Fatalf("sleep trend len = %d, want 45 (full window, no 30-day cap)", len(sa.Trend))
 	}
 	lastTrend := sa.Trend[len(sa.Trend)-1]
 	if lastTrend.Date != dates[44] || lastTrend.TstMin == nil || lastTrend.RemMin == nil ||

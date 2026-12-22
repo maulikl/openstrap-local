@@ -4,15 +4,27 @@ import type {
   AiReport,
   AiTestInput,
   AiTestResult,
+  AnalyzeAIRequest,
+  Annotation,
+  AnnotationImpact,
+  AnnotationInput,
+  AnnotationsResponse,
+  CohortsResponse,
   DayDetail,
   DeterministicInsightsResponse,
+  DomainResponse,
   HealthResponse,
   OverviewResponse,
+  PromptBundleResponse,
   RawBandResponse,
   RawRangesResponse,
   RawRrResponse,
   RawSeriesResponse,
+  SavedQueriesResponse,
+  SavedQuery,
+  SavedQueryInput,
   ScanInboxResponse,
+  ScatterResponse,
   SessionDetailResponse,
   SessionsResponse,
   SqlQueryResult,
@@ -161,8 +173,66 @@ export const getStatus = () => request<StatusResponse>('/status');
 
 export const getOverview = () => request<OverviewResponse>('/overview');
 
+export interface TrendsArgs {
+  from?: string | null;
+  to?: string | null;
+  metrics?: string[];
+  bucket?: 'day' | 'week' | 'month';
+  compare?: 'prev' | 'yoy';
+}
+
+export function fetchTrends(args: TrendsArgs = {}): Promise<TrendsResponse> {
+  return request<TrendsResponse>(
+    `/trends${qs({
+      from: args.from ?? undefined,
+      to: args.to ?? undefined,
+      metrics: args.metrics?.length ? args.metrics.join(',') : undefined,
+      bucket: args.bucket,
+      compare: args.compare,
+    })}`,
+  );
+}
+
 export function getTrends(from: string, to: string, metrics: string[]): Promise<TrendsResponse> {
-  return request<TrendsResponse>(`/trends${qs({ from, to, metrics: metrics.join(',') })}`);
+  return fetchTrends({ from, to, metrics });
+}
+
+export interface ScatterArgs {
+  x: string;
+  y: string;
+  lag?: number;
+  from?: string | null;
+  to?: string | null;
+  regime?: string;
+}
+
+export function fetchScatter(args: ScatterArgs): Promise<ScatterResponse> {
+  return request<ScatterResponse>(
+    `/trends/scatter${qs({
+      x: args.x,
+      y: args.y,
+      lag: args.lag ?? 0,
+      from: args.from ?? undefined,
+      to: args.to ?? undefined,
+      regime: args.regime && args.regime !== 'all' ? args.regime : undefined,
+    })}`,
+  );
+}
+
+export interface CohortsArgs {
+  granularity?: 'week' | 'month';
+  from?: string | null;
+  to?: string | null;
+}
+
+export function fetchCohorts(args: CohortsArgs = {}): Promise<CohortsResponse> {
+  return request<CohortsResponse>(
+    `/cohorts${qs({
+      granularity: args.granularity ?? 'month',
+      from: args.from ?? undefined,
+      to: args.to ?? undefined,
+    })}`,
+  );
 }
 
 export function getDay(date: string): Promise<DayDetail> {
@@ -228,17 +298,123 @@ export const deleteAiConfig = () =>
 export const testAi = (input?: AiTestInput) => postJson<AiTestResult>('/ai/test', input ?? {});
 export const getAiReports = () => request<{ reports: AiReport[] }>('/ai/reports');
 
-export function analyzeAi(args: { preset: string; windowDays: number; question?: string }): Promise<AiReport> {
-  return postJson<AiReport>('/ai/analyze', args);
+/** Normalize an analyze request so `window` and `windowDays` both work. */
+export function normalizeAnalyzeRequest(args: AnalyzeAIRequest): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    preset: args.preset,
+    windowDays: args.windowDays ?? (typeof args.window === 'number' ? args.window : undefined),
+    question: args.question,
+    mode: args.mode,
+    allowOffline: args.allowOffline,
+  };
+  if (body.windowDays === undefined) {
+    if (args.window === 'all') body.windowDays = 3650;
+    else if (typeof args.window === 'string' && args.window.trim()) {
+      const n = Number(args.window);
+      if (Number.isFinite(n) && n > 0) body.windowDays = n;
+    }
+  }
+  return body;
+}
+
+export function analyzeAI(args: AnalyzeAIRequest): Promise<AiReport> {
+  return postJson<AiReport>('/ai/analyze', normalizeAnalyzeRequest(args));
+}
+
+/** Backwards-compatible alias for callers using the older camel-case name. */
+export const analyzeAi = analyzeAI;
+
+export interface AIDossierArgs {
+  preset?: string;
+  window?: string | number;
+  question?: string;
+}
+
+export function fetchAIDossier(args: AIDossierArgs = {}): Promise<PromptBundleResponse> {
+  return request<PromptBundleResponse>(
+    `/ai/dossier${qs({
+      preset: args.preset,
+      window: args.window,
+      question: args.question,
+    })}`,
+  );
 }
 
 export const deleteAiReport = (id: string) =>
   request<{ ok: boolean }>(`/ai/reports/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
+/* --------------------------- Annotations --------------------------- */
+
+export interface AnnotationsArgs {
+  from?: string | null;
+  to?: string | null;
+  category?: string;
+}
+
+export function fetchAnnotations(args: AnnotationsArgs = {}): Promise<AnnotationsResponse> {
+  return request<AnnotationsResponse>(
+    `/annotations${qs({
+      from: args.from ?? undefined,
+      to: args.to ?? undefined,
+      category: args.category,
+    })}`,
+  );
+}
+
+export function createAnnotation(input: AnnotationInput): Promise<Annotation> {
+  return postJson<Annotation>('/annotations', input);
+}
+
+export function updateAnnotation(
+  id: string,
+  input: Partial<AnnotationInput>,
+): Promise<Annotation> {
+  return request<Annotation>(`/annotations/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export function deleteAnnotation(id: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/annotations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function fetchAnnotationImpact(id: string): Promise<AnnotationImpact> {
+  return request<AnnotationImpact>(`/annotations/${encodeURIComponent(id)}/impact`);
+}
+
 /* -------------------------------- SQL -------------------------------- */
 
 export const getSqlSchema = () => request<SqlSchemaResponse>('/sql/schema');
 export const runSql = (sql: string) => postJson<SqlQueryResult>('/sql/query', { sql });
+
+export function fetchSavedQueries(): Promise<SavedQueriesResponse> {
+  return request<SavedQueriesResponse>('/sql/saved');
+}
+
+export function createSavedQuery(input: SavedQueryInput): Promise<SavedQuery> {
+  return postJson<SavedQuery>('/sql/saved', input);
+}
+
+export function deleteSavedQuery(id: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>(`/sql/saved/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/* ------------------------------- Domain ------------------------------ */
+
+export interface DomainArgs {
+  table?: string;
+  limit?: number;
+}
+
+export function fetchDomain(args: DomainArgs = {}): Promise<DomainResponse> {
+  return request<DomainResponse>(
+    `/domain${qs({
+      table: args.table,
+      limit: args.limit,
+    })}`,
+  );
+}
 
 /* ----------------------------- Uploads ------------------------------ */
 

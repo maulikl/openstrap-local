@@ -1,24 +1,28 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import {
+  Activity,
+  ArrowDownRight,
   ArrowUpRight,
   BatteryMedium,
   BedDouble,
+  Brain,
   ChevronRight,
   Dumbbell,
+  HeartPulse,
+  Moon,
   Radio,
+  ShieldCheck,
   Sparkles,
+  TrendingUp,
   UploadCloud,
   Wind,
 } from 'lucide-react';
-import UPlotChart, { type ChartSeam, type TooltipContent } from '../components/UPlotChart';
-import { RadialGauge } from '../components/RadialGauge';
-import { Sparkline } from '../components/Sparkline';
-import { InsightCardView } from '../components/InsightCard';
+import UPlotChart, { type ChartSeries, type TooltipContent } from '../components/UPlotChart';
 import { SourceBadge } from '../components/SourceBadge';
 import { UploadPanel } from '../components/UploadPanel';
-import { Button, DeltaBadge, ErrorState, Pill, SectionHeading, Segmented, Skeleton } from '../components/ui';
-import { useOverview, useStatus } from '../lib/hooks';
-import { METRICS, readinessZone, type MetricKey } from '../lib/metrics';
+import { Button, DeltaBadge, ErrorState, Pill, SectionHeading, Skeleton } from '../components/ui';
+import { useCohorts, useDeterministicInsights, useOverview, useStatus } from '../lib/hooks';
+import { COLORS, METRICS, readinessZone, severityTone, type MetricKey } from '../lib/metrics';
 import {
   DASH,
   dayToSec,
@@ -29,110 +33,24 @@ import {
   fmtNumber,
   fmtPct,
   fmtRelative,
+  fmtSigned,
+  fmtSignedMin,
   fmtSleepHours,
   fmtSpan,
 } from '../lib/format';
-import { dayValue, type DaySummary } from '../lib/types';
+import {
+  dayValue,
+  type CohortRow,
+  type InsightCard,
+  type Numeric,
+  type RegimeSummary,
+  type SlopeResult,
+} from '../lib/types';
 import type { Route } from '../lib/routes';
 
-function sourceSeams(days: DaySummary[]): ChartSeam[] {
-  const out: ChartSeam[] = [];
-  for (let i = 1; i < days.length; i += 1) {
-    const prev = days[i - 1];
-    const cur = days[i];
-    const sourceChanged = (prev.source ?? '') !== (cur.source ?? '');
-    const algoChanged =
-      prev.algoVersion != null && cur.algoVersion != null && prev.algoVersion !== cur.algoVersion;
-    if (sourceChanged || algoChanged) {
-      const x = dayToSec(cur.date);
-      if (x > 0) out.push({ x });
-    }
-  }
-  return out;
-}
-
-function HeroStat({
-  metricKey,
-  value,
-  delta,
-  baseline,
-  spark,
-}: {
-  metricKey: MetricKey;
-  value: number | null;
-  delta: number | null;
-  baseline?: number | null;
-  spark: (number | null)[];
-}) {
-  const meta = METRICS[metricKey];
-  return (
-    <div className="group relative overflow-hidden rounded-xl border border-line bg-[#0B0F16]/70 p-3.5 transition-colors hover:border-line-strong">
-      <div className="flex items-center gap-1.5">
-        <span className="h-1.5 w-1.5 rounded-full" style={{ background: meta.color }} />
-        <span className="text-[9.5px] font-medium uppercase tracking-[0.11em] text-muted">{meta.short}</span>
-      </div>
-      <div className="mt-2 flex items-baseline gap-1">
-        <span className="tnum text-[24px] font-semibold leading-none tracking-[-0.02em] text-ink">
-          {fmtNumber(value, meta.digits)}
-        </span>
-        {meta.unit ? <span className="text-[10.5px] text-muted">{meta.unit}</span> : null}
-      </div>
-      <div className="mt-1.5">
-        {value === null && baseline != null ? (
-          <span className="tnum font-mono text-[10px] text-faint">
-            28d avg {fmtNumber(baseline, meta.digits)} · pending
-          </span>
-        ) : (
-          <DeltaBadge delta={delta} digits={1} positiveIsGood={meta.positiveIsGood} suffix="vs 28d" />
-        )}
-      </div>
-      <div className="-mx-1 mt-1.5 opacity-80">
-        <Sparkline data={spark} color={meta.color} height={24} strokeWidth={1.4} />
-      </div>
-    </div>
-  );
-}
-
-function SecondaryCard({
-  icon,
-  label,
-  color,
-  value,
-  unit,
-  children,
-}: {
-  icon: ReactNode;
-  label: string;
-  color: string;
-  value: string;
-  unit?: string;
-  children?: ReactNode;
-}) {
-  return (
-    <div className="surface card-hover flex flex-col p-4">
-      <div className="flex items-center justify-between">
-        <span className="text-[9.5px] font-medium uppercase tracking-[0.11em] text-muted">{label}</span>
-        <span style={{ color }}>{icon}</span>
-      </div>
-      <div className="mt-2 flex items-baseline gap-1">
-        <span className="tnum text-[22px] font-semibold leading-none tracking-[-0.02em] text-ink">{value}</span>
-        {unit ? <span className="text-[10.5px] text-muted">{unit}</span> : null}
-      </div>
-      <div className="mt-2.5 space-y-1.5 border-t border-line pt-2.5">{children}</div>
-    </div>
-  );
-}
-
-function Row({ label, value, accent }: { label: string; value: ReactNode; accent?: string }) {
-  return (
-    <div className="flex items-center justify-between gap-2 text-[10.5px]">
-      <span className="text-faint">{label}</span>
-      <span className="tnum font-mono text-[10.5px]" style={{ color: accent ?? '#98A2B3' }}>
-        {value}
-      </span>
-    </div>
-  );
-}
+/* ------------------------------------------------------------------ */
+/* Onboarding & loading                                                */
+/* ------------------------------------------------------------------ */
 
 function Onboarding({ onNavigate }: { onNavigate: (r: Route) => void }) {
   const { data: status } = useStatus();
@@ -155,8 +73,8 @@ function Onboarding({ onNavigate }: { onNavigate: (r: Route) => void }) {
               biometrics home.
             </h2>
             <p className="mt-3 max-w-[430px] text-[13px] leading-relaxed text-muted">
-              OpenStrap Local turns your WHOOP export and Gen5 band telemetry into a private command center. No cloud, no
-              accounts, no telemetry — just your data on your machine.
+              OpenStrap Local turns your WHOOP export and Gen5 band telemetry into a private longitudinal lab. No cloud,
+              no accounts, no telemetry — just your data on your machine.
             </p>
 
             <ol className="mt-6 space-y-3">
@@ -227,7 +145,7 @@ function Onboarding({ onNavigate }: { onNavigate: (r: Route) => void }) {
 
       <div className="grid gap-3 sm:grid-cols-3">
         {[
-          { label: 'Readiness-first', body: 'Recovery, HRV, RHR and strain with honest nulls — never zero-filled.' },
+          { label: 'Longitudinal-first', body: 'Multi-month baselines, Theil-Sen slopes and period comparisons — never a single-day guess.' },
           { label: 'Provenance visible', body: 'WHOOP exports and native band data stay visually distinct, always.' },
           { label: 'Optional AI, BYOK', body: 'Deterministic insights run locally. AI is off until you bring a key.' },
         ].map((f) => (
@@ -244,16 +162,223 @@ function Onboarding({ onNavigate }: { onNavigate: (r: Route) => void }) {
 function PageSkeleton() {
   return (
     <div className="space-y-5">
-      <Skeleton className="h-[300px] w-full rounded-2xl" />
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <Skeleton className="h-[58px] w-full rounded-xl" />
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         {[0, 1, 2, 3].map((i) => (
-          <Skeleton key={i} className="h-[112px] rounded-xl" />
+          <Skeleton key={i} className="h-[190px] rounded-xl" />
         ))}
       </div>
-      <Skeleton className="h-[340px] w-full rounded-2xl" />
+      <Skeleton className="h-[320px] w-full rounded-2xl" />
     </div>
   );
 }
+
+/* ------------------------------------------------------------------ */
+/* Small presentational helpers                                        */
+/* ------------------------------------------------------------------ */
+
+function autonomicState(pattern: string | undefined, calibrating?: boolean) {
+  if (calibrating || !pattern || pattern === 'calibrating') {
+    return { label: 'Calibrating', color: '#6B7488' };
+  }
+  switch (pattern) {
+    case 'adapted':
+      return { label: 'Adapted', color: COLORS.emerald };
+    case 'overload_watch':
+      return { label: 'Overload Watch', color: COLORS.amber };
+    case 'maladaptation_watch':
+      return { label: 'Maladaptation Watch', color: COLORS.rose };
+    default:
+      return { label: pattern.replace(/_/g, ' '), color: COLORS.cyan };
+  }
+}
+
+function regimeLabel(r: { source?: string; deviceFamily?: string }): string {
+  const s = (r.source ?? '').toLowerCase();
+  const d = (r.deviceFamily ?? '').toLowerCase();
+  if (s.includes('whoop')) return 'WHOOP export';
+  if (s === 'band' || s.includes('native') || d.includes('gen5')) return 'Native Gen5';
+  const source = r.source || 'unknown';
+  return r.deviceFamily ? `${source} · ${r.deviceFamily}` : source;
+}
+
+function regimeColor(r: { source?: string; deviceFamily?: string }, index: number): string {
+  const label = regimeLabel(r).toLowerCase();
+  if (label.includes('whoop')) return COLORS.violet;
+  if (label.includes('native') || label.includes('gen5')) return COLORS.teal;
+  return [COLORS.emerald, COLORS.cyan, COLORS.amber, COLORS.coral][index % 4];
+}
+
+function slopeText(metricKey: string, slope: number | null): string {
+  if (slope === null) return DASH;
+  const digits = metricKey === 'strain' ? 2 : 1;
+  const meta = METRICS[metricKey as MetricKey];
+  const unit = metricKey === 'tst_min' ? 'min/mo' : meta?.unit ? `${meta.unit}/mo` : '/mo';
+  return fmtSigned(slope, digits, unit);
+}
+
+function slopeGood(metricKey: string, slope: number | null): boolean | null {
+  if (slope === null) return null;
+  const dir = METRICS[metricKey as MetricKey]?.betterDirection ?? 'neutral';
+  if (dir === 'neutral') return null;
+  return dir === 'up' ? slope > 0 : slope < 0;
+}
+
+function deltaFormat(key: string): { digits: number; unit: string } {
+  switch (key) {
+    case 'rmssd':
+      return { digits: 1, unit: 'ms' };
+    case 'rhr':
+      return { digits: 1, unit: 'bpm' };
+    case 'tst_min':
+      return { digits: 0, unit: 'min' };
+    case 'strain':
+      return { digits: 2, unit: '' };
+    default:
+      return { digits: 1, unit: '' };
+  }
+}
+
+function MiniStat({
+  label,
+  value,
+  sub,
+  accent,
+}: {
+  label: string;
+  value: string;
+  sub?: ReactNode;
+  accent?: string;
+}) {
+  return (
+    <div className="min-w-0">
+      <p className="text-[8.5px] font-medium uppercase tracking-[0.1em] text-faint">{label}</p>
+      <p className="tnum mt-0.5 truncate font-mono text-[12px]" style={{ color: accent ?? '#C6CEDB' }}>
+        {value}
+      </p>
+      {sub ? <p className="truncate font-mono text-[8.5px] text-faint">{sub}</p> : null}
+    </div>
+  );
+}
+
+function BriefCard({
+  icon,
+  eyebrow,
+  headline,
+  badge,
+  metrics,
+  whatItMeans,
+  whatToTry,
+  children,
+}: {
+  icon: ReactNode;
+  eyebrow: string;
+  headline: string;
+  badge?: ReactNode;
+  metrics: ReactNode;
+  whatItMeans?: string;
+  whatToTry?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <section className="surface flex flex-col p-4">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="grid h-7 w-7 place-items-center rounded-lg border border-line bg-raised text-dim">
+            {icon}
+          </span>
+          <div>
+            <p className="text-[8.5px] font-semibold uppercase tracking-[0.12em] text-faint">{eyebrow}</p>
+            <h3 className="mt-0.5 text-[12.5px] font-semibold leading-snug text-ink">{headline}</h3>
+          </div>
+        </div>
+        {badge}
+      </div>
+      <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2.5 border-y border-line py-2.5">{metrics}</div>
+      {children}
+      {whatItMeans ? (
+        <div className="mt-2.5">
+          <p className="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-faint">What this means</p>
+          <p className="mt-0.5 text-[10.5px] leading-relaxed text-muted">{whatItMeans}</p>
+        </div>
+      ) : null}
+      {whatToTry ? (
+        <div className="mt-2">
+          <p className="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-emerald/80">What to try</p>
+          <p className="mt-0.5 text-[10.5px] leading-relaxed text-dim">{whatToTry}</p>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function LongitudinalInsightCard({
+  card,
+  onOpen,
+}: {
+  card: InsightCard;
+  onOpen?: () => void;
+}) {
+  const tone = severityTone(card.severity);
+  return (
+    <article className="surface relative overflow-hidden p-4">
+      <span className="absolute inset-y-0 left-0 w-[2px]" style={{ background: tone.color }} />
+      <div className="flex items-start gap-3">
+        <span
+          className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg"
+          style={{ background: tone.bg, color: tone.color, border: `1px solid ${tone.border}` }}
+        >
+          <Brain size={13} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[9px] font-semibold uppercase tracking-[0.12em]" style={{ color: tone.color }}>
+              {card.severity}
+            </span>
+            <span className="text-[9px] uppercase tracking-[0.12em] text-faint">· {card.category}</span>
+            {card.metric ? (
+              <span className="ml-auto rounded border border-line bg-raised px-1.5 py-px font-mono text-[9px] text-faint">
+                {card.metric}
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-1 text-[13px] font-medium leading-snug text-ink">{card.title}</p>
+          <p className="mt-1 text-[11.5px] leading-relaxed text-muted">{card.detail}</p>
+          {card.whatItMeans ? (
+            <div className="mt-2.5 rounded-lg border border-line/70 bg-[#0A0D13] px-2.5 py-2">
+              <p className="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-faint">What this means</p>
+              <p className="mt-0.5 text-[10.5px] leading-relaxed text-dim">{card.whatItMeans}</p>
+            </div>
+          ) : null}
+          {card.whatToTry ? (
+            <div className="mt-1.5 rounded-lg border border-emerald/20 bg-emerald/[0.035] px-2.5 py-2">
+              <p className="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-emerald/80">What to try</p>
+              <p className="mt-0.5 text-[10.5px] leading-relaxed text-dim">{card.whatToTry}</p>
+            </div>
+          ) : null}
+          {card.evidence ? (
+            <p className="mt-2 truncate rounded border border-line/70 bg-[#0A0D13] px-2 py-1 font-mono text-[9.5px] text-faint">
+              {card.evidence}
+            </p>
+          ) : null}
+          {onOpen ? (
+            <button
+              type="button"
+              onClick={onOpen}
+              className="ring-focus mt-2 inline-flex items-center gap-1 text-[10px] font-medium text-muted transition-colors hover:text-ink"
+            >
+              Open in Insights Studio <ChevronRight size={11} />
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Main page                                                           */
+/* ------------------------------------------------------------------ */
 
 export function OverviewPage({
   onNavigate,
@@ -264,35 +389,67 @@ export function OverviewPage({
 }) {
   const statusQuery = useStatus();
   const overviewQuery = useOverview();
-  const [chartMode, setChartMode] = useState<'rs' | 'hv'>('rs');
+  const insightsQuery = useDeterministicInsights('90');
+  const cohortsQuery = useCohorts('month');
 
   const overview = overviewQuery.data;
   const days = useMemo(() => overview?.recentDays ?? [], [overview]);
-
-  const chart = useMemo(() => {
-    const x = days.map((d) => dayToSec(d.date));
-    if (chartMode === 'rs') {
-      return {
-        data: [x, days.map((d) => dayValue(d, 'readiness')), days.map((d) => dayValue(d, 'strain'))] as [
-          number[],
-          (number | null)[],
-          (number | null)[],
-        ],
-      };
-    }
-    return {
-      data: [x, days.map((d) => dayValue(d, 'rmssd')), days.map((d) => dayValue(d, 'rhr'))] as [
-        number[],
-        (number | null)[],
-        (number | null)[],
-      ],
-    };
-  }, [days, chartMode]);
+  const det = insightsQuery.data;
+  const cohorts = cohortsQuery.data;
 
   const recentDesc = useMemo(
     () => [...days].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 14),
     [days],
   );
+
+  const trajectory = useMemo(() => {
+    const cohortRows = cohorts?.cohorts ?? [];
+    const rows: {
+      period: string;
+      days: number;
+      coveragePct: Numeric;
+      readiness: Numeric;
+      rmssd: Numeric;
+      rhr: Numeric;
+      tstMin: Numeric;
+      strain: Numeric;
+      sri: Numeric;
+      sessions: number;
+    }[] = cohortRows.length
+      ? cohortRows.map((c: CohortRow) => ({
+          period: c.month ?? c.period,
+          days: c.days,
+          coveragePct: c.coveragePct,
+          readiness: c.readiness,
+          rmssd: c.rmssd,
+          rhr: c.rhr,
+          tstMin: c.tstMin,
+          strain: c.strain,
+          sri: c.sri,
+          sessions: c.sessions,
+        }))
+      : (det?.longitudinal?.monthlyCohorts ?? []).map((m) => ({
+          period: m.month,
+          days: m.days,
+          coveragePct: m.coveragePct,
+          readiness: m.readiness,
+          rmssd: m.rmssd,
+          rhr: m.rhr,
+          tstMin: m.tstMin,
+          strain: m.strain,
+          sri: m.sri,
+          sessions: m.sessions,
+        }));
+    const toDay = (period: string) => (period.length === 7 ? `${period}-01` : period);
+    const x = rows.map((r) => dayToSec(toDay(r.period)));
+    const data = [
+      x,
+      rows.map((r) => r.readiness),
+      rows.map((r) => r.rmssd),
+      rows.map((r) => r.rhr),
+    ] as [number[], (number | null)[], (number | null)[], (number | null)[]];
+    return { rows, data };
+  }, [cohorts, det]);
 
   if (statusQuery.isError) {
     return (
@@ -325,242 +482,556 @@ export function OverviewPage({
   const baselines = overview.baselines28d ?? {};
   const deltas = overview.deltas ?? {};
   const band = overview.bandStatus;
-  const workouts = overview.workoutSummary30d;
   const latestTst = latest ? dayValue(latest, 'tst_min') : null;
+  const brief = overview.longitudinalBrief;
+  const uploadRun = overview.latestUploadDiff;
+  const diff = uploadRun?.diff;
 
-  const primary: { key: MetricKey; value: number | null; delta: number | null }[] = [
-    { key: 'readiness', value: readiness, delta: deltas.readiness ?? null },
-    { key: 'rmssd', value: latest ? dayValue(latest, 'rmssd') : null, delta: deltas.rmssd ?? null },
-    { key: 'rhr', value: latest ? dayValue(latest, 'rhr') : null, delta: deltas.rhr ?? null },
-    { key: 'strain', value: latest ? dayValue(latest, 'strain') : null, delta: deltas.strain ?? null },
+  const autonomic = det?.autonomic;
+  const sleepArch = det?.sleepArchitecture;
+  const load = det?.loadAnalysis;
+  const regimes: RegimeSummary[] = det?.longitudinal?.regimes ?? cohorts?.regimes ?? [];
+  const periodCompare = det?.longitudinal?.periodComparison;
+  const comparison = periodCompare?.last90dVsPrior90d ?? null;
+  const slopes: SlopeResult[] = det?.longitudinal?.slopes ?? [];
+  const comparisonMetrics = ['readiness', 'rmssd', 'rhr', 'tst_min', 'strain'];
+
+  const autoPattern = autonomic?.pattern ?? brief?.autonomicPattern;
+  const autoState = autonomicState(autoPattern, autonomic?.calibrating || brief?.calibrating);
+  const autoHeadline = autonomic?.headline || brief?.headline || 'Recovery baseline is calibrating';
+  const autoMeaning =
+    autonomic?.whatItMeans ||
+    brief?.whatItMeans ||
+    'Same-sensor HRV and resting-HR baselines are still building.';
+  const autoTry = autonomic?.whatToTry || brief?.whatToTry || 'Keep wearing your band consistently overnight.';
+
+  const sleepHeadline = sleepArch?.headline || 'Sleep regularity is building';
+  const sleepMeaning = sleepArch?.whatItMeans || 'Not enough nights yet to describe sleep regularity and body clock.';
+  const sleepTry = sleepArch?.whatToTry || 'Keep a steady bedtime and wake window for the next two weeks.';
+
+  const loadHeadline = load?.headline || 'Training load is still calibrating';
+  const loadMeaning =
+    load?.whatItMeans || brief?.summary90d || 'Not enough same-sensor strain history yet to judge load balance.';
+  const loadTry = load?.whatToTry || 'Keep progressing gradually and aim for a steady weekly load.';
+
+  const insights = overview.topInsights?.length ? overview.topInsights.slice(0, 4) : det?.cards?.slice(0, 4) ?? [];
+
+  const trajectorySeries: ChartSeries[] = [
+    { label: 'Readiness', color: COLORS.emerald, width: 1.9 },
+    { label: 'HRV (RMSSD)', color: COLORS.cyan, width: 1.6 },
+    { label: 'Resting HR', color: COLORS.coral, width: 1.6, scale: 'y2' },
   ];
 
-  const seriesForMode =
-    chartMode === 'rs'
-      ? [
-          { label: 'Readiness', color: METRICS.readiness.color, width: 2, scale: 'y' as const },
-          { label: 'Strain', color: METRICS.strain.color, width: 1.75, scale: 'y2' as const },
-        ]
-      : [
-          { label: 'HRV (RMSSD)', color: METRICS.rmssd.color, width: 2, scale: 'y' as const },
-          { label: 'Resting HR', color: METRICS.rhr.color, width: 1.75, scale: 'y2' as const },
-        ];
-
-  const tooltip = (idx: number): TooltipContent | null => {
-    const day = days[idx];
-    if (!day) return null;
-    if (chartMode === 'rs') {
-      return {
-        title: fmtDayShort(day.date),
-        subtitle: day.source ?? undefined,
-        rows: [
-          { label: 'Readiness', value: fmtNumber(dayValue(day, 'readiness'), 0), color: METRICS.readiness.color },
-          { label: 'Strain', value: fmtNumber(dayValue(day, 'strain'), 1), color: METRICS.strain.color },
-        ],
-      };
-    }
+  const trajectoryTooltip = (idx: number): TooltipContent | null => {
+    const row = trajectory.rows[idx];
+    if (!row) return null;
     return {
-      title: fmtDayShort(day.date),
-      subtitle: day.source ?? undefined,
+      title: row.period,
+      subtitle: `${row.days} days · ${fmtPct(row.coveragePct, 0)} coverage`,
       rows: [
-        { label: 'HRV', value: `${fmtNumber(dayValue(day, 'rmssd'), 1)} ms`, color: METRICS.rmssd.color },
-        { label: 'RHR', value: `${fmtNumber(dayValue(day, 'rhr'), 0)} bpm`, color: METRICS.rhr.color },
+        { label: 'Readiness', value: fmtNumber(row.readiness, 0), color: COLORS.emerald },
+        { label: 'HRV', value: `${fmtNumber(row.rmssd, 1)} ms`, color: COLORS.cyan },
+        { label: 'Resting HR', value: `${fmtNumber(row.rhr, 0)} bpm`, color: COLORS.coral },
+        { label: 'Sleep', value: fmtSleepHours(row.tstMin), color: COLORS.violet },
+        { label: 'Strain', value: fmtNumber(row.strain, 1), color: COLORS.orange },
+        { label: 'Interval-SRI', value: fmtNumber(row.sri, 0), color: COLORS.teal },
+        { label: 'Sessions', value: fmtCount(row.sessions), color: '#98A2B3' },
       ],
     };
   };
 
   return (
     <div className="anim-in space-y-5">
-      {/* Hero */}
-      <section className="surface sheen overflow-hidden">
-        <div className="grid lg:grid-cols-[280px_1fr]">
-          <div
-            className="relative flex flex-col items-center justify-center gap-2 border-b border-line px-6 py-7 lg:border-b-0 lg:border-r"
-            style={{
-              background: `radial-gradient(120% 90% at 50% 0%, ${zone.color}12, transparent 68%)`,
-            }}
-          >
-            <div className="absolute left-5 top-5 flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full" style={{ background: zone.color }} />
-              <span className="text-[9px] font-semibold uppercase tracking-[0.14em] text-faint">Today</span>
-            </div>
-            <RadialGauge
-              score={readiness}
-              label={zone.label}
-              color={zone.color}
-              delta={deltas.readiness ?? null}
-              size={212}
-            />
-          </div>
+      {/* Since last upload */}
+      {diff ? (
+        <section className="surface flex flex-wrap items-center gap-x-4 gap-y-2 border-emerald/20 bg-emerald/[0.025] px-4 py-2.5">
+          <Pill color={COLORS.emerald}>
+            <UploadCloud size={10} /> SINCE LAST UPLOAD
+          </Pill>
+          <span className="tnum font-mono text-[11px] text-dim">
+            +{fmtCount(diff.newDays)} new {diff.newDays === 1 ? 'day' : 'days'}
+            {diff.newDaysMin && diff.newDaysMax
+              ? ` · ${fmtDayShort(diff.newDaysMin)} → ${fmtDayShort(diff.newDaysMax)}`
+              : ''}
+          </span>
+          {diff.updatedDays > 0 ? (
+            <span className="tnum font-mono text-[10.5px] text-muted">{diff.updatedDays} updated</span>
+          ) : null}
+          <span className="tnum font-mono text-[10.5px] text-muted">
+            +{fmtCount(diff.newSessions)} sessions
+          </span>
+          {diff.newOneHzRows > 0 ? (
+            <span className="tnum font-mono text-[10.5px] text-faint">
+              +{fmtCount(diff.newOneHzRows)} 1 Hz rows
+            </span>
+          ) : null}
+          {diff.newSeams?.length ? (
+            <Pill color={COLORS.amber}>{diff.newSeams.length} new provenance seam(s)</Pill>
+          ) : brief?.calibrating ? (
+            <Pill color={COLORS.cyan}>Baseline calibrating</Pill>
+          ) : null}
+          <span className="ml-auto flex items-center gap-2">
+            {uploadRun?.filename ? (
+              <span className="hidden truncate font-mono text-[9.5px] text-faint sm:inline">{uploadRun.filename}</span>
+            ) : null}
+            <Button variant="ghost" size="sm" onClick={() => onNavigate('data')} icon={<ArrowUpRight size={12} />}>
+              Data Manager
+            </Button>
+          </span>
+        </section>
+      ) : null}
 
-          <div className="p-5 sm:p-6">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-[19px] font-semibold tracking-[-0.02em] text-ink">
-                    {latest ? fmtDayLong(latest.date) : 'No daily reading'}
-                  </h2>
-                  {latest ? (
-                    <SourceBadge
-                      source={latest.source}
-                      deviceFamily={latest.deviceFamily}
-                      imported={latest.imported}
-                      algoVersion={latest.algoVersion}
-                    />
-                  ) : null}
-                  {latest && latest.finalized === false ? (
-                    <Pill color="#F59E0B" title="This day is still being finalized by the device">
-                      Provisional
-                    </Pill>
-                  ) : null}
+      {/* Compact latest-day context strip */}
+      <section className="surface flex flex-wrap items-center gap-x-5 gap-y-3 px-4 py-3">
+        <div className="flex min-w-[210px] items-center gap-2.5">
+          <span
+            className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border font-mono text-[15px] font-semibold"
+            style={{ color: zone.color, borderColor: `${zone.color}38`, background: `${zone.color}10` }}
+          >
+            {fmtNumber(readiness, 0)}
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-[12px] font-medium text-ink">
+              {latest ? fmtDayLong(latest.date) : 'No daily reading'}
+            </p>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+              {latest ? (
+                <SourceBadge
+                  source={latest.source}
+                  deviceFamily={latest.deviceFamily}
+                  imported={latest.imported}
+                  algoVersion={latest.algoVersion}
+                  compact
+                />
+              ) : null}
+              <span className="text-[9.5px] text-faint">{zone.label} · latest day context</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-1 flex-wrap items-center gap-x-5 gap-y-2 border-l border-line pl-4">
+          <MiniStat
+            label="HRV"
+            value={`${fmtNumber(latest ? dayValue(latest, 'rmssd') : null, 1)} ms`}
+            sub={<DeltaBadge delta={deltas.rmssd} digits={1} compact suffix="" />}
+            accent={METRICS.rmssd.color}
+          />
+          <div className="min-w-[92px]">
+            <p className="text-[8.5px] font-medium uppercase tracking-[0.1em] text-faint">Resting HR</p>
+            <p className="tnum mt-0.5 font-mono text-[12px]" style={{ color: METRICS.rhr.color }}>
+              {fmtNumber(latest ? dayValue(latest, 'rhr') : null, 0)} bpm
+            </p>
+            <DeltaBadge delta={deltas.rhr} digits={1} positiveIsGood={false} compact suffix="" />
+          </div>
+          <MiniStat
+            label="Sleep"
+            value={fmtSleepHours(latestTst)}
+            sub={latestTst !== null ? `${fmtNumber(latestTst, 0)} min · eff ${fmtPct(latest ? dayValue(latest, 'efficiency') : null, 0)}` : undefined}
+            accent={METRICS.tst_min.color}
+          />
+          <MiniStat
+            label="Strain"
+            value={fmtNumber(latest ? dayValue(latest, 'strain') : null, 1)}
+            sub={`28d base ${fmtNumber(baselines.strain, 1)}`}
+            accent={METRICS.strain.color}
+          />
+          <MiniStat
+            label="Gen5 band"
+            value={band?.latestBatteryPct != null ? fmtPct(band.latestBatteryPct, 0) : DASH}
+            sub={band ? `${fmtSpan(band.oneHzSpanHours)} 1 Hz · ${fmtRelative(band.lastSeenTsMs)}` : 'no band telemetry'}
+            accent={COLORS.teal}
+          />
+        </div>
+
+        <Button variant="secondary" size="sm" onClick={() => onNavigate('trends')} icon={<ArrowUpRight size={13} />}>
+          Explore Trends
+        </Button>
+      </section>
+
+      {/* Longitudinal status brief */}
+      <section>
+        <SectionHeading
+          eyebrow="Longitudinal status brief"
+          title="Recovery patterns, body clock, pacing & provenance"
+          subtitle="Plain-English synthesis of your 90-day deterministic engine — baselines stay within the same sensor regime."
+        />
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+          <BriefCard
+            icon={<HeartPulse size={13} className="text-cyan" />}
+            eyebrow="Autonomic & recovery"
+            headline={autoHeadline}
+            badge={<Pill color={autoState.color}>{autoState.label.toUpperCase()}</Pill>}
+            metrics={
+              <>
+                <MiniStat
+                  label="lnRMSSD 7d"
+                  value={fmtNumber(autonomic?.lnRmssd7d ?? null, 2)}
+                  sub={`60d base ${fmtNumber(autonomic?.baseline60d ?? null, 2)}`}
+                  accent={METRICS.ln_rmssd.color}
+                />
+                <MiniStat
+                  label="SWC"
+                  value={autonomic?.swc != null ? `±${fmtNumber(autonomic.swc, 3)}` : DASH}
+                  sub="smallest worthwhile change"
+                />
+                <MiniStat
+                  label="HRV CV7"
+                  value={fmtPct(autonomic?.cv7 ?? null, 1)}
+                  sub={`base ${fmtPct(autonomic?.baselineCv ?? null, 1)}`}
+                  accent={COLORS.amber}
+                />
+                <MiniStat
+                  label="RHR 7d"
+                  value={`${fmtNumber(autonomic?.rhr7 ?? null, 1)} bpm`}
+                  sub={`60d base ${fmtNumber(autonomic?.rhrBaseline60d ?? null, 1)}`}
+                  accent={METRICS.rhr.color}
+                />
+              </>
+            }
+            whatItMeans={autoMeaning}
+            whatToTry={autoTry}
+          />
+
+          <BriefCard
+            icon={<Moon size={13} className="text-violet" />}
+            eyebrow="Sleep & body clock"
+            headline={sleepHeadline}
+            badge={
+              <Pill color={COLORS.violet}>
+                SRI {fmtNumber(sleepArch?.intervalSri ?? brief?.sri ?? null, 0)}
+              </Pill>
+            }
+            metrics={
+              <>
+                <MiniStat
+                  label="Interval-SRI"
+                  value={fmtNumber(sleepArch?.intervalSri ?? brief?.sri ?? null, 0)}
+                  sub={`${sleepArch?.sriPairs ?? 0} consecutive pairs`}
+                  accent={COLORS.teal}
+                />
+                <MiniStat
+                  label="Social jetlag"
+                  value={fmtSignedMin(sleepArch?.socialJetlagMin ?? brief?.socialJetlagMin ?? null, 0)}
+                  sub={`${sleepArch?.socialJetlagFreeNights ?? 0} free / ${sleepArch?.socialJetlagWorkNights ?? 0} work nights`}
+                  accent={COLORS.amber}
+                />
+                <MiniStat
+                  label="Bedtime SD"
+                  value={sleepArch?.onsetSdMin != null ? `±${fmtNumber(sleepArch.onsetSdMin, 0)} min` : DASH}
+                  sub="28d circular SD"
+                />
+                <MiniStat
+                  label="Wake SD"
+                  value={sleepArch?.offsetSdMin != null ? `±${fmtNumber(sleepArch.offsetSdMin, 0)} min` : DASH}
+                  sub="28d circular SD"
+                />
+              </>
+            }
+            whatItMeans={sleepMeaning}
+            whatToTry={sleepTry}
+          />
+
+          <BriefCard
+            icon={<TrendingUp size={13} className="text-orange" />}
+            eyebrow="Training load & pacing"
+            headline={loadHeadline}
+            badge={
+              <Pill
+                color={
+                  load?.uncoupledZone === 'overreaching'
+                    ? COLORS.rose
+                    : load?.uncoupledZone === 'optimal'
+                      ? COLORS.emerald
+                      : load?.uncoupledZone === 'building'
+                        ? COLORS.sky
+                        : '#6B7488'
+                }
+              >
+                {(load?.uncoupledZone || 'calibrating').replace(/_/g, ' ').toUpperCase()}
+              </Pill>
+            }
+            metrics={
+              <>
+                <MiniStat
+                  label="EWMA load ratio"
+                  value={fmtNumber(load?.uncoupledEwma ?? load?.ewmaRatio ?? load?.uncoupledRatio ?? brief?.loadRatio ?? null, 2)}
+                  sub={load?.ewmaWarmupOk === false ? 'warm-up < 28d' : 'uncoupled 7d : lagged chronic'}
+                  accent={COLORS.orange}
+                />
+                <MiniStat
+                  label="Foster monotony"
+                  value={fmtNumber(load?.monotony ?? brief?.monotony ?? null, 2)}
+                  sub={load?.monotonyFlagged ? 'above personal p75' : load?.monotonyStatus || 'normal range'}
+                  accent={load?.monotonyFlagged ? COLORS.amber : undefined}
+                />
+                <MiniStat
+                  label="Weekly load Δ"
+                  value={fmtSigned(load?.weeklyLoadDeltaPct ?? null, 0, '%')}
+                  sub={`week load ${fmtNumber(load?.weeklyLoad ?? null, 1)}`}
+                  accent={
+                    load?.weeklyLoadDeltaPct != null && load.weeklyLoadDeltaPct > 25 ? COLORS.amber : undefined
+                  }
+                />
+                <MiniStat
+                  label="Foster strain"
+                  value={fmtNumber(load?.fosterStrain ?? null, 0)}
+                  sub="load × monotony"
+                />
+              </>
+            }
+            whatItMeans={loadMeaning}
+            whatToTry={loadTry}
+          />
+
+          <BriefCard
+            icon={<ShieldCheck size={13} className="text-teal" />}
+            eyebrow="Sensor regimes & calibration"
+            headline={
+              regimes.length > 0
+                ? `${regimes.length} provenance regime${regimes.length === 1 ? '' : 's'}`
+                : 'No provenance regimes yet'
+            }
+            badge={
+              <Pill color={brief?.calibrating || regimes.some((r) => r.calibrating) ? COLORS.amber : COLORS.emerald}>
+                {brief?.calibrating || regimes.some((r) => r.calibrating) ? 'CALIBRATING' : 'CALIBRATED'}
+              </Pill>
+            }
+            metrics={
+              regimes.length === 0 ? (
+                <p className="col-span-2 text-[10.5px] leading-relaxed text-muted">
+                  Import history to see source/device/algorithm regimes. Baselines never blend across devices.
+                </p>
+              ) : (
+                <div className="col-span-2 space-y-2.5">
+                  {regimes.map((r, idx) => {
+                    const color = regimeColor(r, idx);
+                    const target = r.calibrationTarget > 0 ? r.calibrationTarget : 28;
+                    const pct = Math.max(0, Math.min(100, (r.days / target) * 100));
+                    return (
+                      <div key={`${r.source}-${r.deviceFamily}-${r.algoVersion}-${idx}`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-dim">
+                            <span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
+                            {regimeLabel(r)}
+                          </span>
+                          <Pill color={r.calibrating ? COLORS.amber : COLORS.emerald} className="!text-[8.5px]">
+                            {r.calibrating ? `${r.days}/${target}d calibrating` : `${r.days}d calibrated`}
+                          </Pill>
+                        </div>
+                        <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-white/[0.05]">
+                          <span
+                            className="block h-full rounded-full"
+                            style={{ width: `${pct}%`, background: r.calibrating ? COLORS.amber : color }}
+                          />
+                        </div>
+                        <p className="mt-1 font-mono text-[8.5px] text-faint">
+                          {r.from && r.to ? `${fmtDayShort(r.from)} → ${fmtDayShort(r.to)} · ` : ''}
+                          {r.source}/{r.deviceFamily || 'unknown'}/v{r.algoVersion}
+                        </p>
+                      </div>
+                    );
+                  })}
                 </div>
-                <p className="mt-1 text-[11.5px] text-muted">
-                  {latest
-                    ? `${fmtNumber(latestTst, 0)} min sleep · efficiency ${fmtPct(
-                        dayValue(latest, 'efficiency'),
-                        0,
-                      )} · resp ${fmtNumber(dayValue(latest, 'resp_rate'), 1)}/min`
-                    : 'Import a snapshot to begin.'}
+              )
+            }
+            whatItMeans="Baselines and load ratios are computed inside each source/device/algorithm regime so historical WHOOP exports and native Gen5 capture are never blended silently."
+            whatToTry="Let the newest sensor regime reach its 28-day calibration target before comparing it directly with older history."
+          />
+        </div>
+      </section>
+
+      {/* Multi-month trajectory & period comparison */}
+      <section>
+        <SectionHeading
+          eyebrow="Multi-month trajectory"
+          title="90-day shift, monthly cohorts & Theil-Sen slopes"
+          subtitle={
+            comparison?.currentFrom && comparison?.currentTo
+              ? `Current ${comparison.currentFrom} → ${comparison.currentTo} vs prior ${comparison.priorFrom} → ${comparison.priorTo}`
+              : 'Comparing the most recent 90 days against the prior 90 days.'
+          }
+          action={
+            <Button variant="secondary" size="sm" onClick={() => onNavigate('trends')} icon={<ArrowUpRight size={13} />}>
+              Open Trends
+            </Button>
+          }
+        />
+
+        <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-5">
+          {comparisonMetrics.map((key) => {
+            const meta = METRICS[key as MetricKey];
+            const delta = comparison?.deltas?.[key] ?? null;
+            const pct = comparison?.pctDeltas?.[key] ?? null;
+            const slope = slopes.find((s) => s.metric === key) ?? null;
+            const slopeValue = slope?.slopePerMonth ?? null;
+            const good = slopeGood(key, slopeValue);
+            const slopeColor = good === null ? '#6B7488' : good ? COLORS.emerald : COLORS.rose;
+            const df = deltaFormat(key);
+            const Arrow = slopeValue != null && slopeValue < 0 ? ArrowDownRight : ArrowUpRight;
+            return (
+              <div key={key} className="surface p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[9.5px] font-medium uppercase tracking-[0.09em] text-muted">
+                    <span className="h-1.5 w-1.5 rounded-full" style={{ background: meta.color }} />
+                    {meta.short}
+                  </span>
+                  {slope?.meaningful ? <Pill color={COLORS.cyan} className="!text-[8px]">MEANINGFUL</Pill> : null}
+                </div>
+                <p className="tnum mt-2 font-mono text-[20px] font-semibold leading-none text-ink">
+                  {fmtSigned(delta, df.digits, df.unit)}
+                </p>
+                <p className="tnum mt-1 font-mono text-[10px] text-muted">
+                  {pct !== null ? `${fmtSigned(pct, 1, '%')} vs prior 90d` : 'No paired prior window'}
+                </p>
+                <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2">
+                  <span className="inline-flex items-center gap-1 font-mono text-[10px]" style={{ color: slopeColor }}>
+                    {slopeValue != null ? <Arrow size={11} /> : null}
+                    {slopeText(key, slopeValue)}
+                  </span>
+                  <span className="font-mono text-[8.5px] text-faint">
+                    {slope ? `n=${slope.n} · ${slope.meaningful ? '> SWC' : 'within noise'}` : 'needs 45d'}
+                  </span>
+                </div>
+                {slope?.interpretation ? (
+                  <p className="mt-1.5 line-clamp-2 text-[9.5px] leading-relaxed text-faint" title={slope.interpretation}>
+                    {slope.interpretation}
+                  </p>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="mt-3 grid gap-4 xl:grid-cols-[1.35fr_0.65fr]">
+          <div className="surface p-4 sm:p-5">
+            <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <p className="label">Monthly cohorts</p>
+                <h3 className="mt-0.5 text-[14px] font-semibold text-ink">Readiness, HRV & resting HR trajectory</h3>
+                <p className="mt-0.5 text-[10.5px] text-muted">
+                  Monthly means across your full history · click a row to open the full explorer
                 </p>
               </div>
-              <Button variant="ghost" size="sm" onClick={() => onNavigate('trends')} icon={<ArrowUpRight size={13} />}>
-                Trends
-              </Button>
+              <Pill color={COLORS.indigo}>{trajectory.rows.length} months</Pill>
             </div>
+            {cohortsQuery.isLoading && !cohorts ? (
+              <Skeleton className="h-[250px] w-full rounded-xl" />
+            ) : trajectory.rows.length > 0 ? (
+              <UPlotChart
+                data={trajectory.data}
+                series={trajectorySeries}
+                height={248}
+                xTick="day"
+                tooltip={trajectoryTooltip}
+                showY2
+                yFmt={(v) => fmtNumber(v, 0)}
+                y2Fmt={(v) => fmtNumber(v, 0)}
+              />
+            ) : (
+              <div className="flex h-[248px] items-center justify-center rounded-xl border border-dashed border-line text-[11px] text-muted">
+                No monthly cohorts yet — import at least a few weeks of daily history.
+              </div>
+            )}
+          </div>
 
-            <div className="mt-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-              {primary.map((p) => (
-                <HeroStat
-                  key={p.key}
-                  metricKey={p.key}
-                  value={p.value}
-                  delta={p.delta}
-                  baseline={baselines[p.key] ?? null}
-                  spark={days.map((d) => dayValue(d, p.key))}
-                />
-              ))}
+          <div className="surface overflow-hidden">
+            <div className="flex items-center justify-between border-b border-line px-4 py-3">
+              <div>
+                <p className="label">Cohort table</p>
+                <h3 className="mt-0.5 text-[12.5px] font-semibold text-ink">Monthly rollup</h3>
+              </div>
+              <Pill color={COLORS.violet}>
+                {comparison ? `${comparison.currentDays}/${comparison.priorDays}d` : DASH}
+              </Pill>
+            </div>
+            <div className="max-h-[248px] overflow-auto">
+              <table className="w-full border-collapse text-[10.5px]">
+                <thead className="sticky top-0 z-10 bg-[#0B0F16] text-left">
+                  <tr className="border-b border-line text-[8.5px] uppercase tracking-[0.08em] text-faint">
+                    <th className="px-3 py-2 font-medium">Month</th>
+                    <th className="px-2 py-2 text-right font-medium">Ready</th>
+                    <th className="px-2 py-2 text-right font-medium">HRV</th>
+                    <th className="px-2 py-2 text-right font-medium">RHR</th>
+                    <th className="px-2 py-2 text-right font-medium">Sleep</th>
+                    <th className="px-2 py-2 text-right font-medium">SRI</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...trajectory.rows].reverse().map((row) => (
+                    <tr
+                      key={row.period}
+                      tabIndex={0}
+                      onClick={() => onNavigate('trends')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onNavigate('trends');
+                        }
+                      }}
+                      className="ring-focus cursor-pointer border-b border-line/60 transition-colors last:border-b-0 hover:bg-white/[0.025]"
+                      title="Open monthly trends"
+                    >
+                      <td className="whitespace-nowrap px-3 py-1.5 font-mono text-dim">
+                        {row.period}
+                        <span className="ml-1 text-[8.5px] text-faint">{row.days}d</span>
+                      </td>
+                      <td className="tnum px-2 py-1.5 text-right font-mono" style={{ color: COLORS.emerald }}>
+                        {fmtNumber(row.readiness, 0)}
+                      </td>
+                      <td className="tnum px-2 py-1.5 text-right font-mono" style={{ color: COLORS.cyan }}>
+                        {fmtNumber(row.rmssd, 1)}
+                      </td>
+                      <td className="tnum px-2 py-1.5 text-right font-mono" style={{ color: COLORS.coral }}>
+                        {fmtNumber(row.rhr, 0)}
+                      </td>
+                      <td className="tnum px-2 py-1.5 text-right font-mono text-dim">{fmtSleepHours(row.tstMin)}</td>
+                      <td className="tnum px-2 py-1.5 text-right font-mono text-dim">{fmtNumber(row.sri, 0)}</td>
+                    </tr>
+                  ))}
+                  {trajectory.rows.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-8 text-center text-[10.5px] text-muted">
+                        No monthly cohorts yet.
+                      </td>
+                    </tr>
+                  ) : null}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
       </section>
 
-      {/* Secondary metrics */}
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <SecondaryCard
-          icon={<BedDouble size={14} />}
-          label="Sleep · last night"
-          color={METRICS.tst_min.color}
-          value={fmtSleepHours(latestTst)}
-          unit={latestTst !== null ? `${fmtNumber(latestTst, 0)} min` : undefined}
-        >
-          <Row
-            label="Efficiency"
-            value={fmtPct(latest ? dayValue(latest, 'efficiency') : null, 0)}
-            accent="#A78BFA"
-          />
-          <Row label="28d baseline" value={fmtSleepHours(baselines.tst_min)} />
-          <Row
-            label="Delta"
-            value={
-              <DeltaBadge
-                delta={deltas.tst_min}
-                digits={1}
-                unit="min"
-                positiveIsGood
-                compact
-                suffix=""
-              />
-            }
-          />
-        </SecondaryCard>
-
-        <SecondaryCard
-          icon={<Wind size={14} />}
-          label="Respiratory rate"
-          color={METRICS.resp_rate.color}
-          value={fmtNumber(latest ? dayValue(latest, 'resp_rate') : null, 1)}
-          unit="/min"
-        >
-          <Row label="28d baseline" value={fmtNumber(baselines.resp_rate, 2)} />
-          <Row
-            label="Delta"
-            value={
-              <DeltaBadge
-                delta={deltas.resp_rate}
-                digits={2}
-                positiveIsGood={false}
-                compact
-                suffix=""
-              />
-            }
-          />
-          <Row
-            label="SpO₂"
-            value={fmtPct(latest ? dayValue(latest, 'spo2') : null, 1)}
-            accent="#38BDF8"
-          />
-        </SecondaryCard>
-
-        <SecondaryCard
-          icon={<Dumbbell size={14} />}
-          label="Workouts · 30d"
-          color={METRICS.strain.color}
-          value={workouts ? fmtCount(workouts.count) : DASH}
-          unit="sessions"
-        >
-          <Row label="Time" value={workouts ? fmtDurationMin(workouts.totalMin) : DASH} />
-          <Row label="Total strain" value={fmtNumber(workouts?.totalStrain ?? null, 1)} accent="#F97316" />
-          <Row label="Calories" value={`${fmtNumber(workouts?.totalCalories ?? null, 0)}`} accent="#F59E0B" />
-        </SecondaryCard>
-
-        <SecondaryCard
-          icon={<BatteryMedium size={14} />}
-          label="Gen5 band telemetry"
-          color="#2DD4BF"
-          value={fmtPct(band?.latestBatteryPct ?? null, 0)}
-          unit={band ? 'battery' : 'no band'}
-        >
-          <Row label="Span" value={band ? fmtSpan(band.oneHzSpanHours) : DASH} accent="#2DD4BF" />
-          <Row label="1 Hz rows" value={band ? fmtCount(band.oneHzRows) : DASH} />
-          <Row label="RR rows" value={band ? fmtCount(band.rrRows) : DASH} />
-          <Row
-            label="Last seen"
-            value={band?.lastSeenTsMs ? fmtRelative(band.lastSeenTsMs) : DASH}
-            accent="#2DD4BF"
-          />
-        </SecondaryCard>
-      </section>
-
-      {/* Chart */}
-      <section className="surface p-4 sm:p-5">
-        <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <p className="label">Trajectory</p>
-            <h2 className="mt-0.5 text-[15px] font-semibold text-ink">Last 30 days</h2>
-            <p className="mt-0.5 text-[11px] text-muted">
-              Hover for exact values · vertical lines mark provenance transitions
-            </p>
-          </div>
-          <Segmented
-            value={chartMode}
-            onChange={setChartMode}
-            options={[
-              { value: 'rs', label: 'Readiness & Strain' },
-              { value: 'hv', label: 'HRV & RHR' },
-            ]}
-          />
-        </div>
-        <UPlotChart
-          data={chart.data}
-          series={seriesForMode}
-          height={272}
-          xTick="day"
-          seams={sourceSeams(days)}
-          tooltip={tooltip}
-          showY2
-          yFmt={(v) => fmtNumber(v, 0)}
-          y2Fmt={(v) => fmtNumber(v, 0)}
+      {/* Top deterministic insights with plain-English meaning */}
+      <section>
+        <SectionHeading
+          eyebrow="Deterministic engine · 90d"
+          title="What the data means & what to try"
+          subtitle="Evidence-backed local math with plain-English interpretation — no model, no cloud."
+          action={
+            <Button variant="secondary" size="sm" onClick={() => onNavigate('insights')} icon={<ArrowUpRight size={13} />}>
+              Insights Studio
+            </Button>
+          }
         />
+        {insightsQuery.isLoading && !det && insights.length === 0 ? (
+          <div className="grid gap-3 md:grid-cols-2">
+            {[0, 1].map((i) => (
+              <Skeleton key={i} className="h-[180px] rounded-xl" />
+            ))}
+          </div>
+        ) : insights.length > 0 ? (
+          <div className="grid gap-3 md:grid-cols-2">
+            {insights.map((card) => (
+              <LongitudinalInsightCard key={card.id} card={card} onOpen={() => onNavigate('insights')} />
+            ))}
+          </div>
+        ) : (
+          <div className="surface flex items-center gap-3 p-5 text-[12px] text-muted">
+            <Sparkles size={15} className="text-emerald" />
+            Not enough history yet for deterministic insights. Keep importing snapshots.
+          </div>
+        )}
       </section>
 
       {/* Recent days */}
@@ -606,38 +1077,62 @@ export function OverviewPage({
         </section>
       ) : null}
 
-      {/* Insights */}
-      <section>
-        <SectionHeading
-          eyebrow="Deterministic engine"
-          title="Top insights"
-          subtitle="Computed locally from your history — no model, no cloud."
-          action={
-            <Button variant="secondary" size="sm" onClick={() => onNavigate('insights')} icon={<ArrowUpRight size={13} />}>
-              Insights Studio
-            </Button>
-          }
-        />
-        {overview.topInsights?.length ? (
-          <div className="grid gap-3 md:grid-cols-2">
-            {overview.topInsights.slice(0, 4).map((card) => (
-              <InsightCardView
-                key={card.id}
-                card={card}
-                dense
-                onOpen={() => {
-                  if (latest?.date) onSelectDay(latest.date);
-                  else onNavigate('insights');
-                }}
-              />
-            ))}
+      {/* Workout + band context footer cards (kept compact) */}
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="surface flex items-center gap-3 p-3.5">
+          <span className="grid h-8 w-8 place-items-center rounded-lg bg-orange/10 text-orange">
+            <Dumbbell size={14} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[9px] uppercase tracking-[0.1em] text-faint">Workouts · 30d</p>
+            <p className="tnum font-mono text-[13px] text-ink">
+              {overview.workoutSummary30d ? fmtCount(overview.workoutSummary30d.count) : DASH}{' '}
+              <span className="text-[9.5px] text-muted">sessions</span>
+            </p>
           </div>
-        ) : (
-          <div className="surface flex items-center gap-3 p-5 text-[12px] text-muted">
-            <Sparkles size={15} className="text-emerald" />
-            Not enough history yet for deterministic insights. Keep importing snapshots.
+          <div className="text-right font-mono text-[9.5px] text-faint">
+            <p>{overview.workoutSummary30d ? fmtDurationMin(overview.workoutSummary30d.totalMin) : DASH}</p>
+            <p className="text-orange">{fmtNumber(overview.workoutSummary30d?.totalStrain ?? null, 1)} strain</p>
           </div>
-        )}
+        </div>
+        <div className="surface flex items-center gap-3 p-3.5">
+          <span className="grid h-8 w-8 place-items-center rounded-lg bg-violet/10 text-violet">
+            <BedDouble size={14} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[9px] uppercase tracking-[0.1em] text-faint">Sleep · 28d median stages</p>
+            <p className="tnum font-mono text-[13px] text-ink">
+              {fmtPct(sleepArch?.deepPct28d ?? null, 0)} deep · {fmtPct(sleepArch?.remPct28d ?? null, 0)} REM
+            </p>
+          </div>
+        </div>
+        <div className="surface flex items-center gap-3 p-3.5">
+          <span className="grid h-8 w-8 place-items-center rounded-lg bg-cyan/10 text-cyan">
+            <Wind size={14} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[9px] uppercase tracking-[0.1em] text-faint">Autonomic native trackers</p>
+            <p className="truncate font-mono text-[10px] text-dim">
+              Dip {autonomic?.dipPct?.available ? `${fmtNumber(autonomic.dipPct.median7d ?? null, 1)}%` : `calibrating ${autonomic?.dipPct?.nights ?? 0}/${autonomic?.dipPct?.required ?? 14}`}
+            </p>
+            <p className="truncate font-mono text-[9px] text-faint">
+              PRSA-DC {autonomic?.prsaDc?.available ? `${fmtNumber(autonomic.prsaDc.median ?? null, 1)} ms` : `calibrating ${autonomic?.prsaDc?.nights ?? 0}/${autonomic?.prsaDc?.required ?? 28}`}
+            </p>
+          </div>
+        </div>
+        <div className="surface flex items-center gap-3 p-3.5">
+          <span className="grid h-8 w-8 place-items-center rounded-lg bg-teal/10 text-teal">
+            <BatteryMedium size={14} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[9px] uppercase tracking-[0.1em] text-faint">Allostatic load proxy</p>
+            <p className="tnum font-mono text-[13px] text-ink">
+              {fmtNumber(det?.allostaticLoad?.score ?? null, 0)}
+              <span className="text-[9.5px] text-muted"> /100 · {det?.allostaticLoad?.status || 'calibrating'}</span>
+            </p>
+          </div>
+          <Activity size={14} className="text-teal" />
+        </div>
       </section>
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] text-faint">

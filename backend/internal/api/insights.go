@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"openstrap-local/internal/insights"
@@ -40,9 +42,10 @@ func (s *Server) handleDeterministic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessions, _ := s.Store.AllSessions(ctx)
+	annotations, _ := s.Store.ListAnnotations(ctx, "", "", "")
 	tel, _ := s.Engine.Telemetry(ctx)
 	res := insights.Compute(insights.Input{
-		Days: days, Sessions: sessions, Telemetry: tel,
+		Days: days, Sessions: sessions, Annotations: annotations, Telemetry: tel,
 		BandEvents: s.Store.CountBandEvents(ctx), TZOffsetMin: s.Store.TZOffsetMinutes(ctx),
 		WindowDays: windowDays, Now: time.Now().UTC(),
 	})
@@ -50,6 +53,56 @@ func (s *Server) handleDeterministic(w http.ResponseWriter, r *http.Request) {
 		res.WindowDays = len(days)
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func parseWindowDays(raw string) int {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "30":
+		return 30
+	case "90", "":
+		return 90
+	case "365":
+		return 365
+	case "all":
+		return 0
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+		return clampWindowDays(n)
+	}
+	return 90
+}
+
+func (s *Server) handleAIDossier(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	q := r.URL.Query()
+	preset := strings.ToLower(strings.TrimSpace(q.Get("preset")))
+	if preset == "" {
+		preset = "executive"
+	}
+	if !insights.IsValidPreset(preset) {
+		writeError(w, http.StatusBadRequest, "unknown preset "+preset)
+		return
+	}
+	windowDays := parseWindowDays(q.Get("window"))
+	question := q.Get("question")
+	days, err := s.Store.LoadDayPoints(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sessions, _ := s.Store.AllSessions(ctx)
+	annotations, _ := s.Store.ListAnnotations(ctx, "", "", "")
+	tel, _ := s.Engine.Telemetry(ctx)
+	res := insights.Compute(insights.Input{
+		Days: days, Sessions: sessions, Annotations: annotations, Telemetry: tel,
+		BandEvents: s.Store.CountBandEvents(ctx), TZOffsetMin: s.Store.TZOffsetMinutes(ctx),
+		WindowDays: windowDays, Now: time.Now().UTC(),
+	})
+	if windowDays == 0 {
+		res.WindowDays = len(days)
+	}
+	bundle := insights.BuildPromptBundle(res, days, preset, question)
+	writeJSON(w, http.StatusOK, bundle)
 }
 
 func (s *Server) handleAIConfigGet(w http.ResponseWriter, r *http.Request) {
@@ -108,9 +161,11 @@ func (s *Server) handleAITest(w http.ResponseWriter, r *http.Request) {
 }
 
 type analyzeRequest struct {
-	Preset     string `json:"preset"`
-	WindowDays int    `json:"windowDays"`
-	Question   string `json:"question"`
+	Preset       string `json:"preset"`
+	WindowDays   int    `json:"windowDays"`
+	Question     string `json:"question"`
+	Mode         string `json:"mode"`
+	AllowOffline bool   `json:"allowOffline"`
 }
 
 func (s *Server) handleAIAnalyze(w http.ResponseWriter, r *http.Request) {
@@ -123,19 +178,42 @@ func (s *Server) handleAIAnalyze(w http.ResponseWriter, r *http.Request) {
 		req.WindowDays = 90
 	}
 	req.WindowDays = clampWindowDays(req.WindowDays)
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		if req.AllowOffline {
+			cfg, err := s.AI.PublicConfig(r.Context())
+			if err != nil || !cfg.Configured {
+				mode = "offline"
+			} else {
+				mode = "byok"
+			}
+		} else {
+			mode = "byok"
+		}
+	}
+	if mode != "offline" && mode != "byok" {
+		writeError(w, http.StatusBadRequest, "mode must be offline or byok")
+		return
+	}
 	days, err := s.Store.LoadDayPoints(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	sessions, _ := s.Store.AllSessions(r.Context())
+	annotations, _ := s.Store.ListAnnotations(r.Context(), "", "", "")
 	tel, _ := s.Engine.Telemetry(r.Context())
 	res := insights.Compute(insights.Input{
-		Days: days, Sessions: sessions, Telemetry: tel,
+		Days: days, Sessions: sessions, Annotations: annotations, Telemetry: tel,
 		BandEvents: s.Store.CountBandEvents(r.Context()), TZOffsetMin: s.Store.TZOffsetMinutes(r.Context()),
 		WindowDays: req.WindowDays, Now: time.Now().UTC(),
 	})
-	report, err := s.AI.GenerateReport(r.Context(), req.Preset, req.WindowDays, req.Question, res, days)
+	var report *model.AIReport
+	if mode == "offline" {
+		report, err = s.AI.GenerateOfflineReport(r.Context(), req.Preset, req.WindowDays, req.Question, res, days)
+	} else {
+		report, err = s.AI.GenerateReport(r.Context(), req.Preset, req.WindowDays, req.Question, res, days)
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

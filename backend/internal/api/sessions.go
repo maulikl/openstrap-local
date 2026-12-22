@@ -20,10 +20,21 @@ type sessionTypeStat struct {
 	NextDayHrvPctDelta    *float64 `json:"nextDayHrvPctDelta"`
 }
 
+type weeklyVolumePoint struct {
+	Week          string  `json:"week"`
+	StartDate     string  `json:"startDate"`
+	EndDate       string  `json:"endDate"`
+	Sessions      int     `json:"sessions"`
+	TotalMin      float64 `json:"totalMin"`
+	TotalStrain   float64 `json:"totalStrain"`
+	TotalCalories float64 `json:"totalCalories"`
+}
+
 type sessionsResponse struct {
-	TotalCount int                `json:"totalCount"`
-	Sessions   []model.SessionRow `json:"sessions"`
-	ByType     []sessionTypeStat  `json:"byType"`
+	TotalCount   int                 `json:"totalCount"`
+	Sessions     []model.SessionRow  `json:"sessions"`
+	ByType       []sessionTypeStat   `json:"byType"`
+	WeeklyVolume []weeklyVolumePoint `json:"weeklyVolume"`
 }
 
 func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
@@ -86,9 +97,10 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	days, _ := s.Store.LoadDayPoints(ctx)
 	resp := sessionsResponse{
-		TotalCount: len(sessions),
-		Sessions:   sessionRows(sessions, offset),
-		ByType:     []sessionTypeStat{},
+		TotalCount:   len(sessions),
+		Sessions:     sessionRows(sessions, offset),
+		ByType:       []sessionTypeStat{},
+		WeeklyVolume: buildWeeklyVolume(sessions, offset),
 	}
 	type acc struct {
 		count      int
@@ -153,6 +165,56 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		return resp.ByType[i].Type < resp.ByType[j].Type
 	})
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func buildWeeklyVolume(sessions []model.Session, offsetMin int) []weeklyVolumePoint {
+	type acc struct {
+		start, end string
+		n          int
+		min        float64
+		strain     float64
+		calories   float64
+	}
+	groups := map[string]*acc{}
+	var keys []string
+	for _, x := range sessions {
+		t, err := time.Parse("2006-01-02", time.Unix(x.StartTs+int64(offsetMin)*60, 0).UTC().Format("2006-01-02"))
+		if err != nil {
+			continue
+		}
+		wd := int(t.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		monday := t.AddDate(0, 0, -(wd - 1))
+		key := monday.Format("2006-01-02")
+		a := groups[key]
+		if a == nil {
+			a = &acc{start: key, end: monday.AddDate(0, 0, 6).Format("2006-01-02")}
+			groups[key] = a
+			keys = append(keys, key)
+		}
+		a.n++
+		if x.DurationMin != nil {
+			a.min += *x.DurationMin
+		}
+		if x.Strain != nil {
+			a.strain += *x.Strain
+		}
+		if x.Calories != nil {
+			a.calories += *x.Calories
+		}
+	}
+	sort.Strings(keys)
+	out := make([]weeklyVolumePoint, 0, len(keys))
+	for _, k := range keys {
+		a := groups[k]
+		out = append(out, weeklyVolumePoint{
+			Week: k, StartDate: a.start, EndDate: a.end, Sessions: a.n,
+			TotalMin: a.min, TotalStrain: a.strain, TotalCalories: a.calories,
+		})
+	}
+	return out
 }
 
 func dayByDate(days []model.DayPoint, date string) (model.DayPoint, bool) {

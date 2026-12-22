@@ -27,7 +27,7 @@ export const ROUTES: RouteDef[] = [
     group: 'Command',
     icon: LayoutDashboard,
     title: 'Command Center',
-    subtitle: 'Recovery, readiness and today’s biometric signal',
+    subtitle: 'Longitudinal trends, recovery patterns and provenance-aware baselines',
   },
   {
     id: 'trends',

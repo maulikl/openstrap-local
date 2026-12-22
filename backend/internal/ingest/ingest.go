@@ -138,6 +138,7 @@ func (i *Ingester) IngestFile(ctx context.Context, srcPath, filename string, for
 		ID: newID(), Filename: filename, SHA256: sha, Bytes: snapBytes,
 		SchemaVersion: schemaVersion, Path: snapPath, CreatedAt: now,
 	}
+	prevSnapID := i.store.LatestSnapshotID(ctx)
 
 	existing, duplicate, err := i.store.SaveSnapshot(ctx, sn)
 	if err != nil {
@@ -186,6 +187,12 @@ func (i *Ingester) IngestFile(ctx context.Context, srcPath, filename string, for
 		return run, cause
 	}
 
+	// Capture the pre-ingest snapshot summary before touching meta.sqlite.
+	preDays := i.store.ExistingDaySet(ctx)
+	preSessions := i.store.SessionCount(ctx)
+	preOneHz, preRR := i.rawRowCounts(ctx)
+	preSeams := i.seamDates(ctx)
+
 	stats, err := i.ingestDB(ctx, tmpDB, snapshot.ID)
 	stats.DurationMs = time.Since(start).Milliseconds()
 	if err != nil {
@@ -197,6 +204,11 @@ func (i *Ingester) IngestFile(ctx context.Context, srcPath, filename string, for
 		return failRun(err, stats)
 	}
 	i.refreshRawDays(ctx)
+	diff := i.computeUploadDiff(ctx, prevSnapID, preDays, preSessions, preOneHz, preRR, preSeams, stats)
+	if err := i.store.UpdateUploadDiff(ctx, run.UploadID, diff); err != nil {
+		log.Printf("ingest: update upload diff for %s: %v", run.UploadID, err)
+	}
+	run.Diff = &diff
 	statsJSON, _ := json.Marshal(stats)
 	if err := i.store.MarkSnapshotIngested(ctx, snapshot.ID, string(statsJSON)); err != nil {
 		log.Printf("ingest: mark snapshot %s ingested: %v", snapshot.ID, err)
@@ -883,7 +895,7 @@ func (i *Ingester) ingestMetricVersions(ctx context.Context, db *sql.DB) error {
 }
 
 func (i *Ingester) ingestSessions(ctx context.Context, db *sql.DB) (int, error) {
-	wanted := []string{"id", "start_ts", "end_ts", "type", "status", "calories", "strain", "max_hr", "duration_min", "zone_min_json", "steps", "hrr_bpm", "source", "private", "device_family", "created_at", "avg_hr", "vo2max_estimate", "end_ts_fabricated", "rpe"}
+	wanted := []string{"id", "start_ts", "end_ts", "type", "status", "calories", "strain", "max_hr", "duration_min", "zone_min_json", "steps", "cadence_spm", "hrr_bpm", "source", "private", "device_family", "created_at", "avg_hr", "vo2max_estimate", "end_ts_fabricated", "rpe"}
 	n := 0
 	_, err := scanTable(ctx, db, "sessions", wanted, func(m map[string]any) error {
 		start, ok := asInt64(m["start_ts"])
@@ -909,7 +921,8 @@ func (i *Ingester) ingestSessions(ctx context.Context, db *sql.DB) (int, error) 
 			Calories: asFloatPtr(m["calories"]), MaxHr: asFloatPtr(m["max_hr"]),
 			AvgHr: asFloatPtr(m["avg_hr"]), Source: source, DeviceFamily: asString(m["device_family"]),
 			ZoneMinJSON: asString(m["zone_min_json"]), Steps: asIntPtr(m["steps"]),
-			HRR: asFloatPtr(m["hrr_bpm"]), Private: boolVal(m["private"]), CreatedAt: int64Or(m["created_at"], 0),
+			CadenceSpm: asIntPtr(m["cadence_spm"]),
+			HRR:        asFloatPtr(m["hrr_bpm"]), Private: boolVal(m["private"]), CreatedAt: int64Or(m["created_at"], 0),
 			VO2MaxEstimate: asFloatPtr(m["vo2max_estimate"]), EndFabricated: boolVal(m["end_ts_fabricated"]),
 			RPE: asFloatPtr(m["rpe"]),
 		}
@@ -1046,6 +1059,94 @@ func jsonSafe(v any) any {
 		return hex.EncodeToString(x)
 	default:
 		return x
+	}
+}
+
+func (i *Ingester) rawRowCounts(ctx context.Context) (int64, int64) {
+	onehz, rr, _, _, _, err := i.engine.Counts(ctx)
+	if err != nil {
+		return 0, 0
+	}
+	return onehz, rr
+}
+
+func (i *Ingester) seamDates(ctx context.Context) map[string]bool {
+	out := map[string]bool{}
+	days, err := i.store.LoadDayPoints(ctx)
+	if err != nil {
+		return out
+	}
+	for _, d := range provenanceSeams(days) {
+		out[d] = true
+	}
+	return out
+}
+
+func provenanceSeams(days []model.DayPoint) []string {
+	out := []string{}
+	for idx := 1; idx < len(days); idx++ {
+		prev, cur := days[idx-1], days[idx]
+		if prev.Source != cur.Source || prev.AlgoVersion != cur.AlgoVersion {
+			out = append(out, cur.Date)
+		}
+	}
+	return out
+}
+
+func (i *Ingester) computeUploadDiff(ctx context.Context, prevSnapID string, preDays map[string]bool, preSessions int, preOneHz, preRR int64, preSeams map[string]bool, stats model.UploadStats) model.UploadDiff {
+	postDays := i.store.ExistingDaySet(ctx)
+	newDays := 0
+	minDate, maxDate := "", ""
+	for day := range postDays {
+		if preDays[day] {
+			continue
+		}
+		newDays++
+		if minDate == "" || day < minDate {
+			minDate = day
+		}
+		if maxDate == "" || day > maxDate {
+			maxDate = day
+		}
+	}
+	updatedDays := stats.DaysUpserted - newDays
+	if updatedDays < 0 {
+		updatedDays = 0
+	}
+	postSessions := i.store.SessionCount(ctx)
+	newSessions := postSessions - preSessions
+	if newSessions < 0 {
+		newSessions = 0
+	}
+	postOneHz, postRR := i.rawRowCounts(ctx)
+	newOneHz := postOneHz - preOneHz
+	if newOneHz < 0 {
+		newOneHz = 0
+	}
+	newRR := postRR - preRR
+	if newRR < 0 {
+		newRR = 0
+	}
+	postSeams := i.seamDates(ctx)
+	newSeams := []string{}
+	for seam := range postSeams {
+		if !preSeams[seam] {
+			newSeams = append(newSeams, seam)
+		}
+	}
+	sort.Strings(newSeams)
+	return model.UploadDiff{
+		PreviousSnapshotID: prevSnapID,
+		NewDays:            newDays,
+		UpdatedDays:        updatedDays,
+		NewDaysMin:         minDate,
+		NewDaysMax:         maxDate,
+		NewSessions:        newSessions,
+		NewOneHzRows:       newOneHz,
+		NewRRRows:          newRR,
+		NewSeams:           newSeams,
+		TotalDaysAfter:     len(postDays),
+		TotalSessionsAfter: postSessions,
 	}
 }
 

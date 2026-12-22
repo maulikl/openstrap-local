@@ -12,16 +12,23 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  Save,
   Search,
   Table2,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 import { Button, EmptyState, ErrorState, Pill, Skeleton } from '../components/ui';
 import { useToast } from '../components/Toast';
-import { useSqlSchema } from '../lib/hooks';
+import {
+  useCreateSavedQuery,
+  useDeleteSavedQuery,
+  useSavedQueries,
+  useSqlSchema,
+} from '../lib/hooks';
 import { exportSql, runSql } from '../lib/api';
 import { fmtCount, fmtNumber, fmtRelative } from '../lib/format';
-import type { SqlQueryResult, SqlTable } from '../lib/types';
+import type { SavedQuery, SqlQueryResult, SqlTable } from '../lib/types';
 
 const HISTORY_KEY = 'openstrap.sql.history';
 const HISTORY_LIMIT = 15;
@@ -168,18 +175,28 @@ function SchemaBrowser({
 
 export function SqlWorkbenchPage() {
   const schema = useSqlSchema();
+  const savedQueriesQuery = useSavedQueries();
+  const createSavedQuery = useCreateSavedQuery();
+  const deleteSavedQuery = useDeleteSavedQuery();
   const toast = useToast();
   const [schemaOpen, setSchemaOpen] = useState(true);
   const [tableSearch, setTableSearch] = useState('');
   const [sql, setSql] = useState('');
   const [executedSql, setExecutedSql] = useState<string | null>(null);
   const [presetId, setPresetId] = useState<string | null>(null);
+  const [savedQueryId, setSavedQueryId] = useState<string | null>(null);
+  const [saveOpen, setSaveOpen] = useState(false);
+  const [saveTitle, setSaveTitle] = useState('');
+  const [saveDescription, setSaveDescription] = useState('');
   const [exporting, setExporting] = useState<'csv' | 'parquet' | null>(null);
   const [history, setHistory] = useState<QueryHistoryEntry[]>(() => loadHistory());
   const [historyOpen, setHistoryOpen] = useState(false);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const initialized = useRef(false);
+
+  const savedQueries: SavedQuery[] =
+    savedQueriesQuery.data?.queries ?? savedQueriesQuery.data?.saved ?? [];
 
   useEffect(() => {
     if (initialized.current || !schema.data) return;
@@ -234,6 +251,7 @@ export function SqlWorkbenchPage() {
     const next = `${sql.slice(0, start)}${name}${sql.slice(end)}`;
     setSql(next);
     setPresetId(null);
+    setSavedQueryId(null);
     requestAnimationFrame(() => {
       if (!el) return;
       el.focus();
@@ -245,6 +263,54 @@ export function SqlWorkbenchPage() {
   const clearHistory = () => {
     setHistory([]);
     persistHistory([]);
+  };
+
+  const loadSavedQuery = (q: SavedQuery) => {
+    setSql(q.sql);
+    setPresetId(null);
+    setSavedQueryId(q.id);
+    editorRef.current?.focus();
+  };
+
+  const removeSavedQuery = (q: SavedQuery) => {
+    deleteSavedQuery.mutate(q.id, {
+      onSuccess: () => {
+        if (savedQueryId === q.id) setSavedQueryId(null);
+        toast.push({ title: 'Saved query deleted', message: q.title, tone: 'info' });
+      },
+      onError: (e) =>
+        toast.push({ title: 'Could not delete saved query', message: (e as Error).message, tone: 'error' }),
+    });
+  };
+
+  const submitSavedQuery = () => {
+    const query = sql.trim();
+    if (!query) {
+      toast.push({ title: 'Nothing to save', message: 'Write a SELECT statement first.', tone: 'error' });
+      return;
+    }
+    createSavedQuery.mutate(
+      {
+        title: saveTitle.trim() || undefined,
+        description: saveDescription.trim() || undefined,
+        sql: query,
+      },
+      {
+        onSuccess: (q) => {
+          setSaveOpen(false);
+          setSaveTitle('');
+          setSaveDescription('');
+          setSavedQueryId(q.id);
+          toast.push({
+            title: 'Query saved',
+            message: `${q.title} · persisted in meta.sqlite on the server`,
+            tone: 'success',
+          });
+        },
+        onError: (e) =>
+          toast.push({ title: 'Could not save query', message: (e as Error).message, tone: 'error' }),
+      },
+    );
   };
 
   const exportResult = async (format: 'csv' | 'parquet') => {
@@ -350,6 +416,7 @@ export function SqlWorkbenchPage() {
                   ⌘ / Ctrl + ↵
                 </span>
                 {presetId ? <Pill color="#10B981">PRESET</Pill> : null}
+                {savedQueryId ? <Pill color="#A78BFA">SAVED · SERVER</Pill> : null}
                 <button
                   type="button"
                   onClick={() => setHistoryOpen((v) => !v)}
@@ -363,6 +430,19 @@ export function SqlWorkbenchPage() {
                 >
                   <History size={11} /> History
                   <span className="font-mono text-[9px] text-faint">{history.length}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaveOpen((v) => !v)}
+                  aria-expanded={saveOpen}
+                  className={`ring-focus inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] font-medium transition-colors ${
+                    saveOpen
+                      ? 'border-violet/40 bg-violet/10 text-violet'
+                      : 'border-line bg-raised text-muted hover:text-ink'
+                  }`}
+                  title="Save this query on the server (meta.sqlite)"
+                >
+                  <Save size={11} /> Save Query
                 </button>
               </div>
               <div className="flex items-center gap-2">
@@ -383,6 +463,63 @@ export function SqlWorkbenchPage() {
               </div>
             </div>
 
+            {saveOpen ? (
+              <form
+                className="border-b border-line bg-[#0A0D13]/60 px-3 py-2.5"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitSavedQuery();
+                }}
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[9px] uppercase tracking-[0.09em] text-faint">
+                    Save query to server · persists across browsers &amp; devices
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSaveOpen(false)}
+                    className="text-[9.5px] text-faint transition-colors hover:text-dim"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-[minmax(140px,0.8fr)_minmax(180px,1.2fr)_auto]">
+                  <label className="block">
+                    <span className="mb-1 block text-[9px] uppercase tracking-[0.08em] text-faint">Title</span>
+                    <input
+                      className="field h-8 text-[11.5px]"
+                      value={saveTitle}
+                      onChange={(e) => setSaveTitle(e.target.value)}
+                      placeholder="e.g. Monthly readiness averages"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[9px] uppercase tracking-[0.08em] text-faint">
+                      Description <span className="normal-case tracking-normal text-faint">(optional)</span>
+                    </span>
+                    <input
+                      className="field h-8 text-[11.5px]"
+                      value={saveDescription}
+                      onChange={(e) => setSaveDescription(e.target.value)}
+                      placeholder="What this query is for"
+                    />
+                  </label>
+                  <div className="flex items-end">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      loading={createSavedQuery.isPending}
+                      disabled={!sql.trim()}
+                      icon={<Save size={12} />}
+                    >
+                      Save
+                    </Button>
+                  </div>
+                </div>
+              </form>
+            ) : null}
+
             {schema.data?.presets?.length ? (
               <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line px-3 py-2 no-scrollbar">
                 <span className="shrink-0 pr-1 text-[9px] uppercase tracking-[0.09em] text-faint">Presets</span>
@@ -394,6 +531,7 @@ export function SqlWorkbenchPage() {
                     onClick={() => {
                       setSql(p.sql);
                       setPresetId(p.id);
+                      setSavedQueryId(null);
                       editorRef.current?.focus();
                     }}
                     className={`shrink-0 rounded-full border px-2.5 py-[3px] text-[10px] font-medium transition-colors ${
@@ -407,6 +545,59 @@ export function SqlWorkbenchPage() {
                 ))}
               </div>
             ) : null}
+
+            <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line px-3 py-2 no-scrollbar">
+              <span className="shrink-0 pr-1 text-[9px] uppercase tracking-[0.09em] text-faint">Saved queries</span>
+              <span className="shrink-0 rounded border border-line bg-raised px-1.5 py-px font-mono text-[8px] text-faint">
+                server
+              </span>
+              {savedQueriesQuery.isLoading ? (
+                <Skeleton className="h-5 w-28 shrink-0 rounded-full" />
+              ) : savedQueriesQuery.isError ? (
+                <button
+                  type="button"
+                  onClick={() => void savedQueriesQuery.refetch()}
+                  className="shrink-0 rounded-full border border-amber/30 px-2.5 py-[3px] text-[10px] text-amber hover:bg-amber/10"
+                >
+                  Saved queries unavailable — retry
+                </button>
+              ) : savedQueries.length === 0 ? (
+                <span className="text-[10px] text-faint">
+                  No saved queries yet — use Save Query to persist one in meta.sqlite.
+                </span>
+              ) : (
+                savedQueries.map((q) => (
+                  <span
+                    key={q.id}
+                    className={`inline-flex shrink-0 items-center overflow-hidden rounded-full border transition-colors ${
+                      savedQueryId === q.id
+                        ? 'border-violet/50 bg-violet/10 text-violet'
+                        : 'border-line text-muted hover:border-line-strong'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => loadSavedQuery(q)}
+                      title={q.description || 'Load saved query'}
+                      className="py-[3px] pl-2.5 pr-1.5 text-[10px] font-medium"
+                    >
+                      {q.title}{' '}
+                      <span className="ml-1 font-mono text-[8px] text-faint">SQLITE</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeSavedQuery(q)}
+                      disabled={deleteSavedQuery.isPending}
+                      aria-label={`Delete saved query ${q.title}`}
+                      title="Delete saved query"
+                      className="ring-focus border-l border-line/70 px-1.5 py-[3px] text-faint transition-colors hover:bg-rose/10 hover:text-rose disabled:opacity-30"
+                    >
+                      <Trash2 size={10} />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
 
             {historyOpen ? (
               <div className="border-b border-line bg-[#0A0D13]/50 px-3 py-2">
@@ -437,6 +628,7 @@ export function SqlWorkbenchPage() {
                         onClick={() => {
                           setSql(entry.sql);
                           setPresetId(null);
+                          setSavedQueryId(null);
                           editorRef.current?.focus();
                         }}
                         className="group flex w-full items-start gap-2 rounded-md border border-line/60 bg-[#0B0F16] px-2 py-1.5 text-left transition-colors hover:border-line-strong"
@@ -487,6 +679,7 @@ export function SqlWorkbenchPage() {
                 onChange={(e) => {
                   setSql(e.target.value);
                   setPresetId(null);
+                  setSavedQueryId(null);
                 }}
                 onScroll={(e) => {
                   if (gutterRef.current) gutterRef.current.scrollTop = e.currentTarget.scrollTop;
@@ -508,6 +701,7 @@ export function SqlWorkbenchPage() {
                         const next = `${value.slice(0, start)}  ${value.slice(end)}`;
                         setSql(next);
                         setPresetId(null);
+                        setSavedQueryId(null);
                         requestAnimationFrame(() => {
                           el.selectionStart = el.selectionEnd = start + 2;
                         });
@@ -522,6 +716,7 @@ export function SqlWorkbenchPage() {
                         const next = value.slice(0, lineStart) + indented + value.slice(end);
                         setSql(next);
                         setPresetId(null);
+                        setSavedQueryId(null);
                         requestAnimationFrame(() => {
                           el.selectionStart = start + 2;
                           el.selectionEnd = end + added;
@@ -546,6 +741,7 @@ export function SqlWorkbenchPage() {
                       const next = value.slice(0, lineStart) + nextBlock + value.slice(blockEnd);
                       setSql(next);
                       setPresetId(null);
+                      setSavedQueryId(null);
                       requestAnimationFrame(() => {
                         const nextStart = Math.max(lineStart, start - removedFirst);
                         el.selectionStart = nextStart;

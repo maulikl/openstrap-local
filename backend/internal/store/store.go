@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,7 +74,8 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS uploads (
 			id TEXT PRIMARY KEY, snapshot_id TEXT, filename TEXT NOT NULL, sha256 TEXT NOT NULL,
 			bytes INTEGER NOT NULL, schema_version INTEGER NOT NULL, duplicate INTEGER NOT NULL DEFAULT 0,
-			status TEXT NOT NULL, stats_json TEXT, created_at TEXT NOT NULL, error_msg TEXT)`,
+			status TEXT NOT NULL, stats_json TEXT, created_at TEXT NOT NULL, error_msg TEXT,
+			diff_json TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS day_results (
 			day_id TEXT NOT NULL, algo_version INTEGER NOT NULL, payload_json TEXT NOT NULL,
 			window_json TEXT NOT NULL DEFAULT '{}', computed_at INTEGER NOT NULL DEFAULT 0,
@@ -131,12 +133,21 @@ func (s *Store) migrate() error {
 			id TEXT PRIMARY KEY, preset TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
 			window_days INTEGER NOT NULL, generated_at TEXT NOT NULL, title TEXT NOT NULL,
 			summary TEXT NOT NULL, markdown TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
-			latency_ms INTEGER NOT NULL DEFAULT 0, error TEXT)`,
+			latency_ms INTEGER NOT NULL DEFAULT 0, error TEXT,
+			question TEXT NOT NULL DEFAULT '', snapshot_id TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE IF NOT EXISTS annotations (
+			id TEXT PRIMARY KEY, date TEXT NOT NULL, end_date TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT 'note', title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+			tags_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS saved_queries (
+			id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+			sql TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS ingest_state (
 			snapshot_id TEXT PRIMARY KEY, completed_at TEXT NOT NULL, stats_json TEXT)`,
 		`CREATE INDEX IF NOT EXISTS idx_day_results_day ON day_results (day_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_metric_series_date ON metric_series (date)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions (start_ts)`,
+		`CREATE INDEX IF NOT EXISTS idx_annotations_date ON annotations (date)`,
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -150,6 +161,15 @@ func (s *Store) migrate() error {
 	}
 	// Idempotent column migrations for databases created by older builds.
 	if err := ensureColumn(tx, "uploads", "error_msg", `ALTER TABLE uploads ADD COLUMN error_msg TEXT`); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if err := ensureColumn(tx, "uploads", "diff_json", `ALTER TABLE uploads ADD COLUMN diff_json TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if err := ensureColumn(tx, "ai_reports", "question", `ALTER TABLE ai_reports ADD COLUMN question TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if err := ensureColumn(tx, "ai_reports", "snapshot_id", `ALTER TABLE ai_reports ADD COLUMN snapshot_id TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	if _, err := tx.Exec(`INSERT INTO schema_meta (key,value) VALUES ('schema_version', ?)
@@ -270,6 +290,39 @@ func (s *Store) LatestSnapshot(ctx context.Context) (*model.Snapshot, error) {
 	return &sn, nil
 }
 
+// LatestSnapshotID returns the newest snapshot id, or "" when none exists.
+func (s *Store) LatestSnapshotID(ctx context.Context) string {
+	var id string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM snapshots ORDER BY created_at DESC LIMIT 1`).Scan(&id); err != nil {
+		return ""
+	}
+	return id
+}
+
+// ExistingDaySet returns every distinct day_id currently stored.
+func (s *Store) ExistingDaySet(ctx context.Context) map[string]bool {
+	out := map[string]bool{}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT day_id FROM day_results`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var day string
+		if err := rows.Scan(&day); err == nil && day != "" {
+			out[day] = true
+		}
+	}
+	return out
+}
+
+// SessionCount returns the total number of stored sessions.
+func (s *Store) SessionCount(ctx context.Context) int {
+	var n int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&n)
+	return n
+}
+
 // RecordUpload persists an upload run.
 func (s *Store) RecordUpload(ctx context.Context, run model.UploadRun) error {
 	stats, _ := json.Marshal(run.Stats)
@@ -277,8 +330,12 @@ func (s *Store) RecordUpload(ctx context.Context, run model.UploadRun) error {
 	if run.Duplicate {
 		dup = 1
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO uploads (id,snapshot_id,filename,sha256,bytes,schema_version,duplicate,status,stats_json,created_at,error_msg)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, run.UploadID, nullStr(run.SnapshotID), run.Filename, run.SHA256, run.Bytes, run.SchemaVersion, dup, run.Status, string(stats), run.CreatedAt, nullStr(run.Error))
+	diffJSON := ""
+	if run.Diff != nil {
+		diffJSON = marshalUploadDiff(*run.Diff)
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO uploads (id,snapshot_id,filename,sha256,bytes,schema_version,duplicate,status,stats_json,created_at,error_msg,diff_json)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, run.UploadID, nullStr(run.SnapshotID), run.Filename, run.SHA256, run.Bytes, run.SchemaVersion, dup, run.Status, string(stats), run.CreatedAt, nullStr(run.Error), diffJSON)
 	return err
 }
 
@@ -299,30 +356,85 @@ func (s *Store) UpdateUploadStats(ctx context.Context, id, status string, stats 
 	return err
 }
 
+// UpdateUploadDiff persists the pre/post diff computed for an upload.
+func (s *Store) UpdateUploadDiff(ctx context.Context, id string, diff model.UploadDiff) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE uploads SET diff_json=? WHERE id=?`, marshalUploadDiff(diff), id)
+	return err
+}
+
+func marshalUploadDiff(diff model.UploadDiff) string {
+	if diff.NewSeams == nil {
+		diff.NewSeams = []string{}
+	}
+	b, err := json.Marshal(diff)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func normalizeUploadDiff(d *model.UploadDiff) {
+	if d != nil && d.NewSeams == nil {
+		d.NewSeams = []string{}
+	}
+}
+
 // ListUploads returns uploads newest first.
 func (s *Store) ListUploads(ctx context.Context, limit int) ([]model.UploadRun, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,status,filename,sha256,bytes,schema_version,duplicate,COALESCE(stats_json,'{}'),created_at,COALESCE(error_msg,'')
+	rows, err := s.db.QueryContext(ctx, `SELECT id,status,filename,sha256,bytes,schema_version,duplicate,COALESCE(stats_json,'{}'),COALESCE(diff_json,''),created_at,COALESCE(error_msg,'')
 		FROM uploads ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []model.UploadRun
+	out := []model.UploadRun{}
 	for rows.Next() {
 		var u model.UploadRun
 		var dup int
-		var statsJSON string
-		if err := rows.Scan(&u.UploadID, &u.Status, &u.Filename, &u.SHA256, &u.Bytes, &u.SchemaVersion, &dup, &statsJSON, &u.CreatedAt, &u.Error); err != nil {
+		var statsJSON, diffJSON string
+		if err := rows.Scan(&u.UploadID, &u.Status, &u.Filename, &u.SHA256, &u.Bytes, &u.SchemaVersion, &dup, &statsJSON, &diffJSON, &u.CreatedAt, &u.Error); err != nil {
 			return nil, err
 		}
 		u.Duplicate = dup != 0
 		_ = json.Unmarshal([]byte(statsJSON), &u.Stats)
+		if strings.TrimSpace(diffJSON) != "" {
+			var d model.UploadDiff
+			if err := json.Unmarshal([]byte(diffJSON), &d); err == nil {
+				normalizeUploadDiff(&d)
+				u.Diff = &d
+			}
+		}
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// LatestUploadWithDiff returns the newest upload that has a stored diff, or nil.
+func (s *Store) LatestUploadWithDiff(ctx context.Context) (*model.UploadRun, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT id,status,filename,sha256,bytes,schema_version,duplicate,COALESCE(stats_json,'{}'),COALESCE(diff_json,''),created_at,COALESCE(error_msg,'')
+		FROM uploads WHERE COALESCE(diff_json,'') <> '' ORDER BY created_at DESC LIMIT 1`)
+	var u model.UploadRun
+	var dup int
+	var statsJSON, diffJSON string
+	if err := row.Scan(&u.UploadID, &u.Status, &u.Filename, &u.SHA256, &u.Bytes, &u.SchemaVersion, &dup, &statsJSON, &diffJSON, &u.CreatedAt, &u.Error); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	u.Duplicate = dup != 0
+	_ = json.Unmarshal([]byte(statsJSON), &u.Stats)
+	if strings.TrimSpace(diffJSON) != "" {
+		var d model.UploadDiff
+		if err := json.Unmarshal([]byte(diffJSON), &d); err == nil {
+			normalizeUploadDiff(&d)
+			u.Diff = &d
+		}
+	}
+	return &u, nil
 }
 
 // --- daily ---
@@ -381,7 +493,7 @@ func (s *Store) UpsertSession(ctx context.Context, x model.Session) error {
 			trace_samples=excluded.trace_samples,rpe=excluded.rpe,created_at=excluded.created_at,avg_hr=excluded.avg_hr,
 			vo2max_estimate=excluded.vo2max_estimate,end_ts_fabricated=excluded.end_ts_fabricated`,
 		x.ID, x.StartTs, x.EndTs, x.Type, x.Status, x.Calories, x.Strain, x.MaxHr, x.DurationMin, x.ZoneMinJSON,
-		x.Steps, nil, x.HRR, x.Source, b2i(x.Private), nullStr(x.DeviceFamily), nil, nil, x.RPE, x.CreatedAt,
+		x.Steps, x.CadenceSpm, x.HRR, x.Source, b2i(x.Private), nullStr(x.DeviceFamily), nil, nil, x.RPE, x.CreatedAt,
 		x.AvgHr, x.VO2MaxEstimate, b2i(x.EndFabricated))
 	return err
 }
@@ -492,12 +604,14 @@ func (s *Store) UpsertDomainRow(ctx context.Context, table, rowKey, snapshotID, 
 // --- reads ---
 
 // LoadDayPoints loads every day_result with its metric series and provenance,
-// sorted ascending by date.
+// sorted ascending by date. Missing sleep timing metrics are derived from the
+// stored day payload, and ln_rmssd is derived from rmssd when absent.
 func (s *Store) LoadDayPoints(ctx context.Context) ([]model.DayPoint, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT d.day_id, d.algo_version, d.imported, d.finalized, d.partial, d.skipped,
 		       COALESCE(NULLIF(v.source,''), NULLIF(d.source,''), ''),
-		       COALESCE(NULLIF(v.device_family,''), NULLIF(d.device_family,''), '')
+		       COALESCE(NULLIF(v.device_family,''), NULLIF(d.device_family,''), ''),
+		       COALESCE(d.payload_json,'')
 		FROM day_results d
 		LEFT JOIN metric_versions v ON v.date = d.day_id
 		WHERE d.algo_version = (SELECT MAX(d2.algo_version) FROM day_results d2 WHERE d2.day_id = d.day_id)
@@ -507,17 +621,20 @@ func (s *Store) LoadDayPoints(ctx context.Context) ([]model.DayPoint, error) {
 	}
 	defer rows.Close()
 	byDate := map[string]*model.DayPoint{}
+	payloads := map[string]string{}
 	var order []string
 	for rows.Next() {
 		var d model.DayPoint
 		var imp, fin, part, skip int
-		if err := rows.Scan(&d.Date, &d.AlgoVersion, &imp, &fin, &part, &skip, &d.Source, &d.DeviceFamily); err != nil {
+		var payload string
+		if err := rows.Scan(&d.Date, &d.AlgoVersion, &imp, &fin, &part, &skip, &d.Source, &d.DeviceFamily, &payload); err != nil {
 			return nil, err
 		}
 		d.Imported, d.Finalized, d.Partial, d.Skipped = imp != 0, fin != 0, part != 0, skip != 0
 		d.Metrics = map[string]*float64{}
 		cp := d
 		byDate[d.Date] = &cp
+		payloads[d.Date] = payload
 		order = append(order, d.Date)
 	}
 	if err := rows.Err(); err != nil {
@@ -546,11 +663,98 @@ func (s *Store) LoadDayPoints(ctx context.Context) ([]model.DayPoint, error) {
 	if err := mrows.Err(); err != nil {
 		return nil, err
 	}
+	tzOffset := s.TZOffsetMinutes(ctx)
 	out := make([]model.DayPoint, 0, len(order))
 	for _, date := range order {
-		out = append(out, *byDate[date])
+		p := byDate[date]
+		p.TzOffsetMin = tzOffset
+		enrichDayMetrics(p, payloads[date], tzOffset)
+		out = append(out, *p)
 	}
 	return out, nil
+}
+
+func enrichDayMetrics(p *model.DayPoint, payloadJSON string, tzOffsetMin int) {
+	if p == nil || p.Metrics == nil {
+		return
+	}
+	// Derive ln_rmssd from rmssd when metric_series lacks it. Never overwrite
+	// an existing non-null value.
+	if p.Metrics["ln_rmssd"] == nil {
+		if rmssd := p.Metrics["rmssd"]; rmssd != nil && *rmssd > 0 {
+			ln := math.Log(*rmssd)
+			p.Metrics["ln_rmssd"] = &ln
+		}
+	}
+	if strings.TrimSpace(payloadJSON) == "" {
+		return
+	}
+	onsetMs, offsetMs, ok := sleepWindowFromPayload(payloadJSON)
+	if !ok {
+		return
+	}
+	if p.Metrics["sleep_onset_sec"] == nil {
+		v := localClockSeconds(onsetMs/1000.0, tzOffsetMin)
+		p.Metrics["sleep_onset_sec"] = &v
+	}
+	if p.Metrics["sleep_offset_sec"] == nil {
+		v := localClockSeconds(offsetMs/1000.0, tzOffsetMin)
+		p.Metrics["sleep_offset_sec"] = &v
+	}
+	if p.Metrics["midsleep_sec"] == nil {
+		v := localClockSeconds((onsetMs+offsetMs)/2.0/1000.0, tzOffsetMin)
+		p.Metrics["midsleep_sec"] = &v
+	}
+}
+
+func sleepWindowFromPayload(payloadJSON string) (onsetMs, offsetMs float64, ok bool) {
+	var root map[string]any
+	if err := json.Unmarshal([]byte(payloadJSON), &root); err != nil {
+		return 0, 0, false
+	}
+	sleep, _ := root["sleep"].(map[string]any)
+	if sleep == nil {
+		return 0, 0, false
+	}
+	win, _ := sleep["window"].(map[string]any)
+	if win == nil {
+		return 0, 0, false
+	}
+	src := win
+	if v, isMap := win["value"].(map[string]any); isMap {
+		src = v
+	}
+	onset, ok1 := numericValue(src["onset_ms"])
+	offset, ok2 := numericValue(src["offset_ms"])
+	if !ok1 || !ok2 || onset <= 0 || offset <= 0 {
+		return 0, 0, false
+	}
+	return onset, offset, true
+}
+
+func numericValue(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case float32:
+		return float64(x), true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	}
+	return 0, false
+}
+
+func localClockSeconds(epochSec float64, tzOffsetMin int) float64 {
+	v := math.Mod(epochSec+float64(tzOffsetMin)*60, 86400)
+	if v < 0 {
+		v += 86400
+	}
+	return v
 }
 
 // DayResult returns the selected day's stored payload.
@@ -574,7 +778,7 @@ func (s *Store) DayResult(ctx context.Context, date string) (algoVersion int64, 
 // Sessions loads sessions, optionally filtered by local date range and type.
 // offsetMin is applied to start_ts to derive the local date.
 func (s *Store) Sessions(ctx context.Context, from, to, typ string, offsetMin int) ([]model.Session, []string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,start_ts,end_ts,type,status,duration_min,strain,calories,max_hr,avg_hr,source,COALESCE(device_family,''),COALESCE(zone_min_json,'')
+	rows, err := s.db.QueryContext(ctx, `SELECT id,start_ts,end_ts,type,status,duration_min,strain,calories,max_hr,avg_hr,source,COALESCE(device_family,''),COALESCE(zone_min_json,''),steps,cadence_spm,hrr_bpm,vo2max_estimate,rpe
 		FROM sessions ORDER BY start_ts ASC`)
 	if err != nil {
 		return nil, nil, err
@@ -584,9 +788,9 @@ func (s *Store) Sessions(ctx context.Context, from, to, typ string, offsetMin in
 	dates := map[string]bool{}
 	for rows.Next() {
 		var x model.Session
-		var end sql.NullInt64
-		var dur, maxHR, avgHR, strain, cal sql.NullFloat64
-		if err := rows.Scan(&x.ID, &x.StartTs, &end, &x.Type, &x.Status, &dur, &strain, &cal, &maxHR, &avgHR, &x.Source, &x.DeviceFamily, &x.ZoneMinJSON); err != nil {
+		var end, steps, cadence sql.NullInt64
+		var dur, maxHR, avgHR, strain, cal, hrr, vo2max, rpe sql.NullFloat64
+		if err := rows.Scan(&x.ID, &x.StartTs, &end, &x.Type, &x.Status, &dur, &strain, &cal, &maxHR, &avgHR, &x.Source, &x.DeviceFamily, &x.ZoneMinJSON, &steps, &cadence, &hrr, &vo2max, &rpe); err != nil {
 			return nil, nil, err
 		}
 		if end.Valid {
@@ -613,6 +817,26 @@ func (s *Store) Sessions(ctx context.Context, from, to, typ string, offsetMin in
 			v := avgHR.Float64
 			x.AvgHr = &v
 		}
+		if steps.Valid {
+			v := steps.Int64
+			x.Steps = &v
+		}
+		if cadence.Valid {
+			v := cadence.Int64
+			x.CadenceSpm = &v
+		}
+		if hrr.Valid {
+			v := hrr.Float64
+			x.HRR = &v
+		}
+		if vo2max.Valid {
+			v := vo2max.Float64
+			x.VO2MaxEstimate = &v
+		}
+		if rpe.Valid {
+			v := rpe.Float64
+			x.RPE = &v
+		}
 		day := time.Unix(x.StartTs+int64(offsetMin)*60, 0).UTC().Format("2006-01-02")
 		if from != "" && day < from {
 			continue
@@ -638,13 +862,13 @@ func (s *Store) Sessions(ctx context.Context, from, to, typ string, offsetMin in
 
 // SessionByID returns one session in API shape, or nil when absent.
 func (s *Store) SessionByID(ctx context.Context, id string) (*model.SessionRow, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id,start_ts,end_ts,type,status,duration_min,strain,calories,max_hr,avg_hr,source
+	row := s.db.QueryRowContext(ctx, `SELECT id,start_ts,end_ts,type,status,duration_min,strain,calories,max_hr,avg_hr,source,COALESCE(device_family,''),COALESCE(zone_min_json,''),steps,cadence_spm,hrr_bpm,vo2max_estimate,rpe
 		FROM sessions WHERE id=?`, id)
-	var sid, typ, status, source string
+	var sid, typ, status, source, deviceFamily, zoneMinJSON string
 	var start int64
-	var end sql.NullInt64
-	var dur, strain, cal, maxHR, avgHR sql.NullFloat64
-	if err := row.Scan(&sid, &start, &end, &typ, &status, &dur, &strain, &cal, &maxHR, &avgHR, &source); err != nil {
+	var end, steps, cadence sql.NullInt64
+	var dur, strain, cal, maxHR, avgHR, hrr, vo2max, rpe sql.NullFloat64
+	if err := row.Scan(&sid, &start, &end, &typ, &status, &dur, &strain, &cal, &maxHR, &avgHR, &source, &deviceFamily, &zoneMinJSON, &steps, &cadence, &hrr, &vo2max, &rpe); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -655,6 +879,8 @@ func (s *Store) SessionByID(ctx context.Context, id string) (*model.SessionRow, 
 		ID:        sid,
 		Date:      time.Unix(start+int64(offset)*60, 0).UTC().Format("2006-01-02"),
 		StartTsMs: start * 1000, Type: typ, Status: status, Source: source,
+		DeviceFamily: deviceFamily,
+		ZoneMin:      parseZoneMin(zoneMinJSON),
 	}
 	if end.Valid {
 		v := end.Int64 * 1000
@@ -680,7 +906,42 @@ func (s *Store) SessionByID(ctx context.Context, id string) (*model.SessionRow, 
 		v := avgHR.Float64
 		out.AvgHr = &v
 	}
+	if steps.Valid {
+		v := steps.Int64
+		out.Steps = &v
+	}
+	if cadence.Valid {
+		v := cadence.Int64
+		out.CadenceSpm = &v
+	}
+	if hrr.Valid {
+		v := hrr.Float64
+		out.HRRBpm = &v
+	}
+	if vo2max.Valid {
+		v := vo2max.Float64
+		out.VO2MaxEstimate = &v
+	}
+	if rpe.Valid {
+		v := rpe.Float64
+		out.RPE = &v
+	}
 	return out, nil
+}
+
+func parseZoneMin(raw string) map[string]float64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var m map[string]float64
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }
 
 // AllSessions returns every session (used by insights).
@@ -688,6 +949,9 @@ func (s *Store) AllSessions(ctx context.Context) ([]model.Session, error) {
 	out, _, err := s.Sessions(ctx, "", "", "", s.TZOffsetMinutes(ctx))
 	return out, err
 }
+
+// TZOffsetMin is an alias for TZOffsetMinutes.
+func (s *Store) TZOffsetMin(ctx context.Context) int { return s.TZOffsetMinutes(ctx) }
 
 // TZOffsetMinutes reads the travel guard baseline, defaulting to 0.
 func (s *Store) TZOffsetMinutes(ctx context.Context) int {
@@ -921,6 +1185,38 @@ func (s *Store) DomainCounts(ctx context.Context) (map[string]int, error) {
 	return out, rows.Err()
 }
 
+// ListDomainRows returns stored optional domain-table rows, optionally filtered
+// by table name and capped by limit.
+func (s *Store) ListDomainRows(ctx context.Context, tableName string, limit int) ([]model.DomainRow, error) {
+	q := `SELECT table_name,row_key,COALESCE(snapshot_id,''),payload_json FROM domain_rows`
+	var args []any
+	if tableName != "" {
+		q += ` WHERE table_name = ?`
+		args = append(args, tableName)
+	}
+	q += ` ORDER BY table_name ASC, row_key ASC`
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.DomainRow{}
+	for rows.Next() {
+		var r model.DomainRow
+		var payload string
+		if err := rows.Scan(&r.TableName, &r.RowKey, &r.SnapshotID, &payload); err != nil {
+			return nil, err
+		}
+		r.Payload = json.RawMessage(payload)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // RawDays returns the per-day raw summary recorded at ingest.
 func (s *Store) RawDays(ctx context.Context) (map[int64]struct {
 	OneHz, RR   int64
@@ -947,6 +1243,156 @@ func (s *Store) RawDays(ctx context.Context) (map[int64]struct {
 		}{o, r, fa != 0}
 	}
 	return out, rows.Err()
+}
+
+// --- annotations & saved queries ---
+
+// ListAnnotations returns annotations ordered by date, optionally filtered by
+// inclusive date bounds and category.
+func (s *Store) ListAnnotations(ctx context.Context, from, to, category string) ([]model.Annotation, error) {
+	q := `SELECT id,date,COALESCE(end_date,''),COALESCE(category,''),title,COALESCE(notes,''),COALESCE(tags_json,'[]'),created_at,updated_at FROM annotations WHERE 1=1`
+	var args []any
+	if from != "" {
+		q += ` AND date >= ?`
+		args = append(args, from)
+	}
+	if to != "" {
+		q += ` AND date <= ?`
+		args = append(args, to)
+	}
+	if category != "" {
+		q += ` AND category = ?`
+		args = append(args, category)
+	}
+	q += ` ORDER BY date ASC, created_at ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Annotation{}
+	for rows.Next() {
+		a, err := scanAnnotation(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetAnnotation returns one annotation, or nil when absent.
+func (s *Store) GetAnnotation(ctx context.Context, id string) (*model.Annotation, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT id,date,COALESCE(end_date,''),COALESCE(category,''),title,COALESCE(notes,''),COALESCE(tags_json,'[]'),created_at,updated_at FROM annotations WHERE id=?`, id)
+	a, err := scanAnnotation(row.Scan)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func scanAnnotation(scan func(...any) error) (model.Annotation, error) {
+	var a model.Annotation
+	var tagsJSON string
+	if err := scan(&a.ID, &a.Date, &a.EndDate, &a.Category, &a.Title, &a.Notes, &tagsJSON, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		return a, err
+	}
+	if strings.TrimSpace(tagsJSON) != "" {
+		_ = json.Unmarshal([]byte(tagsJSON), &a.Tags)
+	}
+	if a.Tags == nil {
+		a.Tags = []string{}
+	}
+	return a, nil
+}
+
+// SaveAnnotation inserts or updates an annotation.
+func (s *Store) SaveAnnotation(ctx context.Context, a model.Annotation) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if a.ID == "" {
+		a.ID = fmt.Sprintf("ann_%d", time.Now().UnixNano())
+	}
+	if a.Category == "" {
+		a.Category = "note"
+	}
+	if a.Tags == nil {
+		a.Tags = []string{}
+	}
+	if a.CreatedAt == "" {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt == "" {
+		a.UpdatedAt = now
+	}
+	tags, _ := json.Marshal(a.Tags)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO annotations (id,date,end_date,category,title,notes,tags_json,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET date=excluded.date, end_date=excluded.end_date, category=excluded.category,
+			title=excluded.title, notes=excluded.notes, tags_json=excluded.tags_json,
+			updated_at=excluded.updated_at`,
+		a.ID, a.Date, a.EndDate, a.Category, a.Title, a.Notes, string(tags), a.CreatedAt, a.UpdatedAt)
+	return err
+}
+
+// DeleteAnnotation removes an annotation.
+func (s *Store) DeleteAnnotation(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM annotations WHERE id=?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListSavedQueries returns saved Workbench queries.
+func (s *Store) ListSavedQueries(ctx context.Context) ([]model.SavedQuery, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,title,COALESCE(description,''),sql,created_at,updated_at FROM saved_queries ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.SavedQuery{}
+	for rows.Next() {
+		var q model.SavedQuery
+		if err := rows.Scan(&q.ID, &q.Title, &q.Description, &q.SQL, &q.CreatedAt, &q.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, q)
+	}
+	return out, rows.Err()
+}
+
+// SaveSavedQuery inserts or updates a saved Workbench query.
+func (s *Store) SaveSavedQuery(ctx context.Context, q model.SavedQuery) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if q.ID == "" {
+		q.ID = fmt.Sprintf("sq_%d", time.Now().UnixNano())
+	}
+	if q.CreatedAt == "" {
+		q.CreatedAt = now
+	}
+	if q.UpdatedAt == "" {
+		q.UpdatedAt = now
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO saved_queries (id,title,description,sql,created_at,updated_at)
+		VALUES (?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET title=excluded.title, description=excluded.description,
+			sql=excluded.sql, updated_at=excluded.updated_at`,
+		q.ID, q.Title, q.Description, q.SQL, q.CreatedAt, q.UpdatedAt)
+	return err
+}
+
+// DeleteSavedQuery removes a saved Workbench query.
+func (s *Store) DeleteSavedQuery(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM saved_queries WHERE id=?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // --- AI config & reports ---
@@ -996,15 +1442,29 @@ func (s *Store) ClearAIConfig(ctx context.Context) error {
 
 // SaveAIReport inserts a report.
 func (s *Store) SaveAIReport(ctx context.Context, r model.AIReport) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO ai_reports (id,preset,provider,model,window_days,generated_at,title,summary,markdown,tokens,latency_ms,error)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.ID, r.Preset, r.Provider, r.Model, r.WindowDays, r.GeneratedAt, r.Title, r.Summary, r.Markdown, r.Tokens, r.LatencyMs, nullStr(r.Error))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO ai_reports (id,preset,provider,model,window_days,generated_at,title,summary,markdown,tokens,latency_ms,error,question,snapshot_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, r.Preset, r.Provider, r.Model, r.WindowDays, r.GeneratedAt, r.Title, r.Summary, r.Markdown, r.Tokens, r.LatencyMs, nullStr(r.Error), r.Question, r.SnapshotID)
 	return err
+}
+
+// GetAIReport returns one report, or nil when absent.
+func (s *Store) GetAIReport(ctx context.Context, id string) (*model.AIReport, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT id,preset,provider,model,window_days,generated_at,title,summary,markdown,tokens,latency_ms,COALESCE(error,''),COALESCE(question,''),COALESCE(snapshot_id,'')
+		FROM ai_reports WHERE id=?`, id)
+	var r model.AIReport
+	if err := row.Scan(&r.ID, &r.Preset, &r.Provider, &r.Model, &r.WindowDays, &r.GeneratedAt, &r.Title, &r.Summary, &r.Markdown, &r.Tokens, &r.LatencyMs, &r.Error, &r.Question, &r.SnapshotID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &r, nil
 }
 
 // ListAIReports returns reports newest first.
 func (s *Store) ListAIReports(ctx context.Context) ([]model.AIReport, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,preset,provider,model,window_days,generated_at,title,summary,markdown,tokens,latency_ms,COALESCE(error,'')
+	rows, err := s.db.QueryContext(ctx, `SELECT id,preset,provider,model,window_days,generated_at,title,summary,markdown,tokens,latency_ms,COALESCE(error,''),COALESCE(question,''),COALESCE(snapshot_id,'')
 		FROM ai_reports ORDER BY generated_at DESC`)
 	if err != nil {
 		return nil, err
@@ -1013,7 +1473,7 @@ func (s *Store) ListAIReports(ctx context.Context) ([]model.AIReport, error) {
 	out := []model.AIReport{}
 	for rows.Next() {
 		var r model.AIReport
-		if err := rows.Scan(&r.ID, &r.Preset, &r.Provider, &r.Model, &r.WindowDays, &r.GeneratedAt, &r.Title, &r.Summary, &r.Markdown, &r.Tokens, &r.LatencyMs, &r.Error); err != nil {
+		if err := rows.Scan(&r.ID, &r.Preset, &r.Provider, &r.Model, &r.WindowDays, &r.GeneratedAt, &r.Title, &r.Summary, &r.Markdown, &r.Tokens, &r.LatencyMs, &r.Error, &r.Question, &r.SnapshotID); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

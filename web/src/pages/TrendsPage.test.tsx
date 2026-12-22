@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { METRICS } from '../lib/metrics';
 import type { DaySummary } from '../lib/types';
-import { buildTrendChart, formatTrendDisplay, movingAverage, trendTooltipFor } from './TrendsPage';
+import {
+  buildScatterGeometry,
+  buildTrendChart,
+  formatMetricDelta,
+  formatTrendDisplay,
+  movingAverage,
+  trendTooltipFor,
+} from './TrendsPage';
 
 describe('TrendsPage movingAverage helper', () => {
   it('averages only present values and requires enough samples', () => {
@@ -53,5 +60,56 @@ describe('TrendsPage sleep display (no minutes->hours double conversion)', () =>
     expect(chart.avg).toBeNull();
     expect(tip!.rows).toHaveLength(1);
     expect(tip!.rows[0].value).toBe('—');
+  });
+});
+
+describe('TrendsPage longitudinal helpers', () => {
+  it('formats clock metrics in the chart tooltip and summary as 12-hour times', () => {
+    const days: DaySummary[] = [
+      { date: '2026-12-08', source: 'band', metrics: { midsleep_sec: 24300 } },
+      { date: '2026-12-09', source: 'band', metrics: { midsleep_sec: 83700 } },
+    ];
+    const chart = buildTrendChart(days, 'midsleep_sec', 'none');
+    expect(chart.values).toEqual([24300, 83700]);
+    const meta = METRICS.midsleep_sec;
+    expect(formatTrendDisplay(chart.values[0], meta)).toBe('6:45 AM');
+    expect(formatTrendDisplay(chart.values[1], meta)).toBe('11:15 PM');
+    const tip = trendTooltipFor(days, chart, meta, 'none', 0);
+    expect(tip!.rows[0]).toMatchObject({ label: 'Midsleep', value: '6:45 AM' });
+  });
+
+  it('converts period delta displays through metric display transforms', () => {
+    expect(formatMetricDelta(90, METRICS.tst_min)).toBe('+1.5 h');
+    expect(formatMetricDelta(-30, METRICS.tst_min)).toBe('−0.5 h');
+    expect(formatMetricDelta(2.25, METRICS.rmssd)).toBe('+2.3 ms');
+    expect(formatMetricDelta(null, METRICS.readiness)).toBe('—');
+  });
+
+  it('builds scatter geometry with mapped bounds and a clipped linear fit line', () => {
+    const geo = buildScatterGeometry(
+      [
+        { x: 0, y: 1 },
+        { x: 10, y: 5 },
+        { x: 5, y: 3 },
+      ],
+      0.4,
+      1,
+      480,
+      260,
+      36,
+    );
+    expect(geo).not.toBeNull();
+    expect(geo!.xMin).toBeLessThan(0);
+    expect(geo!.xMax).toBeGreaterThan(10);
+    expect(geo!.yMin).toBeLessThan(1);
+    expect(geo!.yMax).toBeGreaterThan(5);
+    expect(geo!.px(5)).toBeGreaterThan(geo!.pad);
+    expect(geo!.px(5)).toBeLessThan(geo!.width - geo!.pad);
+    expect(geo!.py(5)).toBeLessThan(geo!.py(1));
+    expect(geo!.fit).not.toBeNull();
+    expect(Number.isFinite(geo!.fit!.x1)).toBe(true);
+    expect(Number.isFinite(geo!.fit!.y2)).toBe(true);
+    expect(buildScatterGeometry([], null, null)).toBeNull();
+    expect(buildScatterGeometry([{ x: 1, y: 2 }], null, null)?.fit).toBeNull();
   });
 });

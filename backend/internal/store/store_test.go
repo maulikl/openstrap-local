@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"fmt"
+	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"openstrap-local/internal/model"
@@ -600,6 +602,369 @@ func TestTZOffsetAndDomainRows(t *testing.T) {
 	}
 }
 
+func TestLoadDayPointsSleepTimingAndLnRMSSD(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	if err := s.UpsertBaseline(ctx, "tz_travel_guard", `{"offset_min":-300}`, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.TZOffsetMin(ctx); got != -300 {
+		t.Fatalf("TZOffsetMin = %d, want -300", got)
+	}
+	payload := `{"sleep":{"window":{"value":{"onset_ms":21600000,"offset_ms":50400000}}}}`
+	if err := s.UpsertDayResult(ctx, "2026-01-05", 1, payload, `{}`, 1, true, false, false, false,
+		f64(50), f64(60), f64(70), "band", "gen5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertMetric(ctx, "2026-01-05", "rmssd", f64(60)); err != nil {
+		t.Fatal(err)
+	}
+	// Day 2 already has explicit sleep_onset_sec and ln_rmssd: they must win.
+	if err := s.UpsertDayResult(ctx, "2026-01-06", 1, payload, `{}`, 2, true, false, false, false,
+		f64(51), f64(70), f64(71), "band", "gen5"); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]float64{
+		"rmssd": 70, "sleep_onset_sec": 12345, "ln_rmssd": 4.2,
+	} {
+		if err := s.UpsertMetric(ctx, "2026-01-06", k, f64(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Day 3 has no usable sleep window and a NULL rmssd: no derived metrics.
+	if err := s.UpsertDayResult(ctx, "2026-01-07", 1,
+		`{"sleep":{"window":{"value":{"onset_ms":0,"offset_ms":1000}}}}`, `{}`, 3, true, false, false, false,
+		nil, nil, nil, "band", "gen5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertMetric(ctx, "2026-01-07", "rmssd", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	pts, err := s.LoadDayPoints(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pts) != 3 {
+		t.Fatalf("LoadDayPoints len = %d, want 3", len(pts))
+	}
+	for i, p := range pts {
+		if p.TzOffsetMin != -300 {
+			t.Fatalf("pts[%d].TzOffsetMin = %d, want -300", i, p.TzOffsetMin)
+		}
+	}
+	p0 := pts[0]
+	approx := func(name string, got *float64, want float64) {
+		t.Helper()
+		if got == nil || math.Abs(*got-want) > 1e-6 {
+			t.Fatalf("%s = %v, want %v", name, got, want)
+		}
+	}
+	approx("day1 sleep_onset_sec", p0.Metrics["sleep_onset_sec"], 3600)
+	approx("day1 sleep_offset_sec", p0.Metrics["sleep_offset_sec"], 32400)
+	approx("day1 midsleep_sec", p0.Metrics["midsleep_sec"], 18000)
+	approx("day1 ln_rmssd", p0.Metrics["ln_rmssd"], math.Log(60))
+
+	p1 := pts[1]
+	approx("day2 explicit sleep_onset_sec", p1.Metrics["sleep_onset_sec"], 12345)
+	approx("day2 explicit ln_rmssd", p1.Metrics["ln_rmssd"], 4.2)
+	approx("day2 derived sleep_offset_sec", p1.Metrics["sleep_offset_sec"], 32400)
+	approx("day2 derived midsleep_sec", p1.Metrics["midsleep_sec"], 18000)
+
+	p2 := pts[2]
+	if _, ok := p2.Metrics["ln_rmssd"]; ok {
+		t.Fatalf("day3 ln_rmssd should not be derived from NULL rmssd: %v", p2.Metrics["ln_rmssd"])
+	}
+	if _, ok := p2.Metrics["sleep_onset_sec"]; ok {
+		t.Fatalf("day3 sleep_onset_sec should not be derived from invalid window: %v", p2.Metrics["sleep_onset_sec"])
+	}
+}
+
+func TestSessionExtendedFields(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	start := int64(1767574800)
+	end := start + 2550
+	if err := s.UpsertSession(ctx, modelSessionForTest(start, &end)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertSession(ctx, model.Session{
+		ID: "sess-empty", StartTs: start + 100, Type: "walk", Status: "recorded", Source: "band",
+		ZoneMinJSON: "{invalid",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions, _, err := s.Sessions(ctx, "", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("Sessions len = %d, want 2", len(sessions))
+	}
+	got := sessions[0]
+	if got.ZoneMinJSON != `{"z1":12.5}` {
+		t.Fatalf("ZoneMinJSON = %q", got.ZoneMinJSON)
+	}
+	if got.Steps == nil || *got.Steps != 5000 || got.CadenceSpm == nil || *got.CadenceSpm != 174 ||
+		got.HRR == nil || *got.HRR != 22.5 || got.VO2MaxEstimate == nil || *got.VO2MaxEstimate != 55.5 ||
+		got.RPE == nil || *got.RPE != 7.5 || got.DeviceFamily != "gen5" {
+		t.Fatalf("Sessions extended fields = %+v", got)
+	}
+	if sessions[1].Steps != nil || sessions[1].CadenceSpm != nil || sessions[1].HRR != nil ||
+		sessions[1].VO2MaxEstimate != nil || sessions[1].RPE != nil {
+		t.Fatalf("empty session fabricated values: %+v", sessions[1])
+	}
+
+	row, err := s.SessionByID(ctx, "sess-frac")
+	if err != nil || row == nil {
+		t.Fatalf("SessionByID = %v, %v", row, err)
+	}
+	if len(row.ZoneMin) != 1 || row.ZoneMin["z1"] != 12.5 {
+		t.Fatalf("SessionRow.ZoneMin = %v", row.ZoneMin)
+	}
+	if row.Steps == nil || *row.Steps != 5000 || row.CadenceSpm == nil || *row.CadenceSpm != 174 ||
+		row.HRRBpm == nil || *row.HRRBpm != 22.5 || row.VO2MaxEstimate == nil || *row.VO2MaxEstimate != 55.5 ||
+		row.RPE == nil || *row.RPE != 7.5 || row.DeviceFamily != "gen5" {
+		t.Fatalf("SessionRow extended fields = %+v", row)
+	}
+	empty, err := s.SessionByID(ctx, "sess-empty")
+	if err != nil || empty == nil {
+		t.Fatalf("SessionByID(empty) = %v, %v", empty, err)
+	}
+	if empty.ZoneMin != nil || empty.Steps != nil || empty.CadenceSpm != nil ||
+		empty.HRRBpm != nil || empty.VO2MaxEstimate != nil || empty.RPE != nil {
+		t.Fatalf("empty SessionRow fabricated values: %+v", empty)
+	}
+}
+
+func TestAnnotationsSavedQueriesAndDomainRowsCRUD(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	ann1 := model.Annotation{
+		ID: "a1", Date: "2026-01-10", Category: "travel", Title: "Trip",
+		Notes: "flight", Tags: []string{"trip", "work"},
+		CreatedAt: "2026-01-10T00:00:00Z", UpdatedAt: "2026-01-10T00:00:00Z",
+	}
+	ann2 := model.Annotation{
+		ID: "a2", Date: "2026-01-20", EndDate: "2026-01-27", Category: "experiment",
+		Title: "Sauna block", Tags: []string{},
+		CreatedAt: "2026-01-20T00:00:00Z", UpdatedAt: "2026-01-20T00:00:00Z",
+	}
+	ann3 := model.Annotation{
+		ID: "a3", Date: "2026-02-01", Category: "milestone", Title: "Race",
+		CreatedAt: "2026-02-01T00:00:00Z", UpdatedAt: "2026-02-01T00:00:00Z",
+	}
+	for _, a := range []model.Annotation{ann1, ann2, ann3} {
+		if err := s.SaveAnnotation(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.GetAnnotation(ctx, "a1")
+	if err != nil || got == nil {
+		t.Fatalf("GetAnnotation = %v, %v", got, err)
+	}
+	if got.Title != "Trip" || got.Notes != "flight" || len(got.Tags) != 2 || got.Tags[0] != "trip" {
+		t.Fatalf("annotation round trip = %+v", got)
+	}
+	all, err := s.ListAnnotations(ctx, "", "", "")
+	if err != nil || len(all) != 3 || all[0].ID != "a1" || all[2].ID != "a3" {
+		t.Fatalf("ListAnnotations all = %+v, %v", all, err)
+	}
+	if all[2].Tags == nil {
+		t.Fatalf("nil tags should round trip as empty slice: %+v", all[2])
+	}
+	windowed, err := s.ListAnnotations(ctx, "2026-01-15", "2026-01-31", "")
+	if err != nil || len(windowed) != 1 || windowed[0].ID != "a2" {
+		t.Fatalf("ListAnnotations window = %+v, %v", windowed, err)
+	}
+	travel, err := s.ListAnnotations(ctx, "", "", "travel")
+	if err != nil || len(travel) != 1 || travel[0].ID != "a1" {
+		t.Fatalf("ListAnnotations category = %+v, %v", travel, err)
+	}
+	none, err := s.ListAnnotations(ctx, "", "", "missing")
+	if err != nil || len(none) != 0 {
+		t.Fatalf("ListAnnotations missing = %+v, %v", none, err)
+	}
+	ann1.Title = "Trip updated"
+	ann1.UpdatedAt = "2026-01-11T00:00:00Z"
+	if err := s.SaveAnnotation(ctx, ann1); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetAnnotation(ctx, "a1"); got == nil || got.Title != "Trip updated" || got.UpdatedAt != "2026-01-11T00:00:00Z" {
+		t.Fatalf("updated annotation = %+v", got)
+	}
+	if ok, err := s.DeleteAnnotation(ctx, "a1"); err != nil || !ok {
+		t.Fatalf("DeleteAnnotation = %v, %v", ok, err)
+	}
+	if ok, err := s.DeleteAnnotation(ctx, "a1"); err != nil || ok {
+		t.Fatalf("DeleteAnnotation missing = %v, %v", ok, err)
+	}
+	if got, err := s.GetAnnotation(ctx, "a1"); err != nil || got != nil {
+		t.Fatalf("GetAnnotation deleted = %v, %v", got, err)
+	}
+
+	q1 := model.SavedQuery{ID: "q1", Title: "Daily", Description: "d", SQL: "SELECT 1", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"}
+	q2 := model.SavedQuery{ID: "q2", Title: "Weekly", SQL: "SELECT 2", CreatedAt: "2026-01-02T00:00:00Z", UpdatedAt: "2026-01-02T00:00:00Z"}
+	for _, q := range []model.SavedQuery{q1, q2} {
+		if err := s.SaveSavedQuery(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	qs, err := s.ListSavedQueries(ctx)
+	if err != nil || len(qs) != 2 || qs[0].ID != "q1" || qs[1].SQL != "SELECT 2" {
+		t.Fatalf("ListSavedQueries = %+v, %v", qs, err)
+	}
+	q1.Title = "Daily updated"
+	q1.UpdatedAt = "2026-01-03T00:00:00Z"
+	if err := s.SaveSavedQuery(ctx, q1); err != nil {
+		t.Fatal(err)
+	}
+	if qs, _ := s.ListSavedQueries(ctx); qs[0].Title != "Daily updated" || qs[0].UpdatedAt != "2026-01-03T00:00:00Z" {
+		t.Fatalf("updated saved query = %+v", qs[0])
+	}
+	if ok, err := s.DeleteSavedQuery(ctx, "q1"); err != nil || !ok {
+		t.Fatalf("DeleteSavedQuery = %v, %v", ok, err)
+	}
+	if ok, err := s.DeleteSavedQuery(ctx, "q1"); err != nil || ok {
+		t.Fatalf("DeleteSavedQuery missing = %v, %v", ok, err)
+	}
+
+	for _, row := range []struct{ table, key, snap, payload string }{
+		{"journal", "j1", "snap1", `{"text":"hi"}`},
+		{"journal", "j2", "snap1", `{"text":"bye"}`},
+		{"food_entry", "f1", "snap2", `{"kcal":100}`},
+	} {
+		if err := s.UpsertDomainRow(ctx, row.table, row.key, row.snap, row.payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.ListDomainRows(ctx, "", 0)
+	if err != nil || len(rows) != 3 || rows[0].TableName != "food_entry" || rows[1].RowKey != "j1" {
+		t.Fatalf("ListDomainRows = %+v, %v", rows, err)
+	}
+	if string(rows[1].Payload) != `{"text":"hi"}` || rows[1].SnapshotID != "snap1" {
+		t.Fatalf("domain row = %+v", rows[1])
+	}
+	journalRows, err := s.ListDomainRows(ctx, "journal", 1)
+	if err != nil || len(journalRows) != 1 || journalRows[0].RowKey != "j1" {
+		t.Fatalf("ListDomainRows filtered = %+v, %v", journalRows, err)
+	}
+}
+
+func TestUploadDiffPersistenceAndLatestUploadWithDiff(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	if latest, err := s.LatestUploadWithDiff(ctx); err != nil || latest != nil {
+		t.Fatalf("initial LatestUploadWithDiff = %+v, %v", latest, err)
+	}
+	if err := s.RecordUpload(ctx, uploadRun("up-1", "snap-1", "2026-01-01T00:00:00Z", "done", false, modelUploadStats(2))); err != nil {
+		t.Fatal(err)
+	}
+	diff1 := model.UploadDiff{
+		NewDays: 2, UpdatedDays: 0, NewDaysMin: "2026-01-05", NewDaysMax: "2026-01-06",
+		NewSessions: 1, NewOneHzRows: 94, NewRRRows: 32, TotalDaysAfter: 2, TotalSessionsAfter: 1,
+	}
+	if err := s.UpdateUploadDiff(ctx, "up-1", diff1); err != nil {
+		t.Fatal(err)
+	}
+	diff2 := model.UploadDiff{
+		PreviousSnapshotID: "snap-1", NewDays: 1, UpdatedDays: 1,
+		NewDaysMin: "2026-01-07", NewDaysMax: "2026-01-07", NewSessions: 2,
+		NewOneHzRows: 10, NewRRRows: 5, NewSeams: []string{"2026-01-07"},
+		TotalDaysAfter: 3, TotalSessionsAfter: 3,
+	}
+	run2 := uploadRun("up-2", "snap-2", "2026-01-02T00:00:00Z", "done", false, modelUploadStats(3))
+	run2.Diff = &diff2
+	if err := s.RecordUpload(ctx, run2); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.ListUploads(ctx, 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("ListUploads = %+v, %v", runs, err)
+	}
+	if runs[0].UploadID != "up-2" || runs[0].Diff == nil || runs[0].Diff.NewSeams == nil ||
+		len(runs[0].Diff.NewSeams) != 1 || runs[0].Diff.NewSeams[0] != "2026-01-07" ||
+		runs[0].Diff.PreviousSnapshotID != "snap-1" || runs[0].Diff.NewSessions != 2 {
+		t.Fatalf("newest upload diff = %+v", runs[0].Diff)
+	}
+	if runs[1].Diff == nil || runs[1].Diff.NewSeams == nil || len(runs[1].Diff.NewSeams) != 0 ||
+		runs[1].Diff.NewDays != 2 || runs[1].Diff.NewOneHzRows != 94 || runs[1].Diff.NewRRRows != 32 {
+		t.Fatalf("older upload diff = %+v", runs[1].Diff)
+	}
+	var rawDiff string
+	if err := s.DB().QueryRow(`SELECT diff_json FROM uploads WHERE id='up-1'`).Scan(&rawDiff); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rawDiff, `"newSeams":[]`) {
+		t.Fatalf("diff_json newSeams not serialized as []: %s", rawDiff)
+	}
+	latest, err := s.LatestUploadWithDiff(ctx)
+	if err != nil || latest == nil || latest.UploadID != "up-2" || latest.Diff == nil ||
+		latest.Diff.PreviousSnapshotID != "snap-1" {
+		t.Fatalf("LatestUploadWithDiff = %+v, %v", latest, err)
+	}
+}
+
+func TestAIReportQuestionSnapshotIDAndSnapshotHelpers(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	if s.LatestSnapshotID(ctx) != "" {
+		t.Fatalf("initial LatestSnapshotID = %q", s.LatestSnapshotID(ctx))
+	}
+	if len(s.ExistingDaySet(ctx)) != 0 || s.SessionCount(ctx) != 0 {
+		t.Fatalf("initial summary helpers non-empty")
+	}
+	snapA := modelSnapshot("snap-a", "a.db", "sha-a")
+	snapB := modelSnapshot("snap-b", "b.db", "sha-b")
+	snapB.CreatedAt = "2026-01-02T00:00:00Z"
+	for _, sn := range []model.Snapshot{snapA, snapB} {
+		if _, _, err := s.SaveSnapshot(ctx, sn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.LatestSnapshotID(ctx); got != "snap-b" {
+		t.Fatalf("LatestSnapshotID = %q, want snap-b", got)
+	}
+	for _, date := range []string{"2026-01-01", "2026-01-02"} {
+		if err := s.UpsertDayResult(ctx, date, 1, `{}`, `{}`, 0, true, false, false, false, nil, nil, nil, "band", "gen5"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.UpsertSession(ctx, modelSessionForTest(1767574800, nil)); err != nil {
+		t.Fatal(err)
+	}
+	daySet := s.ExistingDaySet(ctx)
+	if len(daySet) != 2 || !daySet["2026-01-01"] || !daySet["2026-01-02"] {
+		t.Fatalf("ExistingDaySet = %v", daySet)
+	}
+	if got := s.SessionCount(ctx); got != 1 {
+		t.Fatalf("SessionCount = %d, want 1", got)
+	}
+
+	report := modelAIReport("rep-q", "2026-01-01T00:00:00Z")
+	report.Question = "Why did HRV drop?"
+	report.SnapshotID = "snap-b"
+	if err := s.SaveAIReport(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetAIReport(ctx, "rep-q")
+	if err != nil || got == nil {
+		t.Fatalf("GetAIReport = %v, %v", got, err)
+	}
+	if got.Question != "Why did HRV drop?" || got.SnapshotID != "snap-b" {
+		t.Fatalf("AIReport extended fields = %+v", got)
+	}
+	reports, err := s.ListAIReports(ctx)
+	if err != nil || len(reports) != 1 || reports[0].Question != "Why did HRV drop?" || reports[0].SnapshotID != "snap-b" {
+		t.Fatalf("ListAIReports extended fields = %+v, %v", reports, err)
+	}
+	if missing, err := s.GetAIReport(ctx, "missing"); err != nil || missing != nil {
+		t.Fatalf("GetAIReport missing = %v, %v", missing, err)
+	}
+}
+
 // --- small builders kept local to avoid importing test helpers across packages ---
 
 func modelSessionForTest(start int64, end *int64) model.Session {
@@ -607,7 +972,7 @@ func modelSessionForTest(start int64, end *int64) model.Session {
 		ID: "sess-frac", StartTs: start, EndTs: end, Type: "run", Status: "recorded",
 		DurationMin: f64(42.5), Strain: f64(11.25), Calories: f64(512.5),
 		MaxHr: f64(181.5), AvgHr: f64(142.25), Source: "band", DeviceFamily: "gen5",
-		ZoneMinJSON: `{"z1":12.5}`, Steps: i64(5000), HRR: f64(22.5),
+		ZoneMinJSON: `{"z1":12.5}`, Steps: i64(5000), CadenceSpm: i64(174), HRR: f64(22.5),
 		Private: true, EndFabricated: true, CreatedAt: 123, VO2MaxEstimate: f64(55.5), RPE: f64(7.5),
 	}
 }
