@@ -663,7 +663,7 @@ func (s *Server) handleTrendsScatter(w http.ResponseWriter, r *http.Request) {
 				dir = "lower"
 			}
 			strength := describeStrengthAPI(math.Abs(r))
-			resp.PlainMeaning = fmt.Sprintf("On days when %s is higher, %s %s day(s) later tends to be %s (%s %s correlation, n=%d).", x, y, lagTextAPI(lag), dir, strength, map[bool]string{true: "positive", false: "negative"}[r >= 0], len(xs))
+			resp.PlainMeaning = fmt.Sprintf("On days when %s is higher, %s %s tends to be %s (%s %s correlation, n=%d).", x, y, lagTextAPI(lag), dir, strength, map[bool]string{true: "positive", false: "negative"}[r >= 0], len(xs))
 			if p > 0.05 || len(xs) < 30 {
 				resp.PlainMeaning += " With this sample size it could still be day-to-day noise."
 			}

@@ -61,7 +61,16 @@ func BuildPromptBundle(res *DeterministicResult, days []model.DayPoint, preset, 
 		"weekCount":        len(dossier.WeeklyCohorts),
 		"autonomicPattern": res.Autonomic.Pattern,
 	}
-	dossierJSON, _ := json.MarshalIndent(dossier, "", "  ")
+	promptDossier := dossier
+	if acwr, ok := promptDossier.ACWR.(ACWR); ok && len(acwr.Series) > 28 {
+		acwr.Series = acwr.Series[len(acwr.Series)-28:]
+		promptDossier.ACWR = acwr
+	} else if acwr, ok := promptDossier.ACWR.(*ACWR); ok && acwr != nil && len(acwr.Series) > 28 {
+		cp := *acwr
+		cp.Series = cp.Series[len(cp.Series)-28:]
+		promptDossier.ACWR = cp
+	}
+	dossierJSON, _ := json.Marshal(promptDossier)
 
 	var b strings.Builder
 	b.WriteString("# OpenStrap Local — " + title + "\n\n")
