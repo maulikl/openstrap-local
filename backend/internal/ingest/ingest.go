@@ -585,12 +585,16 @@ func (i *Ingester) ingestDB(ctx context.Context, dbPath, snapshotID string) (mod
 		archiveDays[d] = true
 	}
 
-	// 3. write Parquet.
+	// 3. write Parquet and release the buffered raw rows immediately.
 	nOneHz, err := i.engine.WriteOneHzPartitions(ctx, onehzParts)
+	onehzParts = nil
+	onehzSeen = nil
 	if err != nil {
 		return stats, fmt.Errorf("write onehz parquet: %w", err)
 	}
 	nRR, err := i.engine.WriteRRPartitions(ctx, rrParts)
+	rrParts = nil
+	rrSeen = nil
 	if err != nil {
 		return stats, fmt.Errorf("write rr parquet: %w", err)
 	}

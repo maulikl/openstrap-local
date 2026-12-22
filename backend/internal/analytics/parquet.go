@@ -130,9 +130,24 @@ func (e *Engine) WriteOneHzPartitions(ctx context.Context, parts map[PartitionKe
 }
 
 func (e *Engine) writeOneHzPartition(ctx context.Context, k PartitionKey, rows []OneHzRow) error {
-	if _, err := e.db.ExecContext(ctx, `DELETE FROM stage_onehz`); err != nil {
+	if _, err := e.db.ExecContext(ctx, `DROP TABLE IF EXISTS stage_onehz`); err != nil {
 		return err
 	}
+	if _, err := e.db.ExecContext(ctx, `CREATE TABLE stage_onehz (
+		device_id TEXT, ts_ms BIGINT, rec_ts BIGINT, counter BIGINT, hr INTEGER,
+		ax DOUBLE, ay DOUBLE, az DOUBLE, spo2_red_raw INTEGER, spo2_ir_raw INTEGER,
+		skin_temp_raw INTEGER, step_count INTEGER, step_cadence INTEGER, activity_class INTEGER,
+		skin_temp_c DOUBLE, on_wrist INTEGER, hr_valid INTEGER, hr_alt INTEGER, ambient_raw INTEGER,
+		device_family TEXT, source TEXT, temp_ch2_c DOUBLE, temp_ch3_c DOUBLE,
+		signal_quality_logvar DOUBLE, dyn_accel_g DOUBLE, ts_subsec INTEGER,
+		band_sleep_state INTEGER, dev_rmssd_ms DOUBLE, dev_resp_brpm DOUBLE, utc_day INTEGER)`); err != nil {
+		return err
+	}
+	defer func() {
+		cctx := context.WithoutCancel(ctx)
+		_, _ = e.db.ExecContext(cctx, `DROP TABLE IF EXISTS stage_onehz`)
+		_, _ = e.db.ExecContext(cctx, `DROP TABLE IF EXISTS merged_onehz`)
+	}()
 	if err := e.appendOneHz(ctx, rows); err != nil {
 		return err
 	}
@@ -175,7 +190,6 @@ func (e *Engine) writeOneHzPartition(ctx context.Context, k PartitionKey, rows [
 	if err := e.copyTableToParquet(ctx, rollupSQL, filepath.Join(rollupDir, "data.parquet")); err != nil {
 		return err
 	}
-	_, _ = e.db.ExecContext(ctx, `DROP TABLE IF EXISTS merged_onehz`)
 	return nil
 }
 
@@ -213,9 +227,19 @@ func (e *Engine) WriteRRPartitions(ctx context.Context, parts map[PartitionKey][
 }
 
 func (e *Engine) writeRRPartition(ctx context.Context, k PartitionKey, rows []RRRow) error {
-	if _, err := e.db.ExecContext(ctx, `DELETE FROM stage_rr`); err != nil {
+	if _, err := e.db.ExecContext(ctx, `DROP TABLE IF EXISTS stage_rr`); err != nil {
 		return err
 	}
+	if _, err := e.db.ExecContext(ctx, `CREATE TABLE stage_rr (
+		device_id TEXT, ts_ms BIGINT, rec_ts BIGINT, beat_index INTEGER, rr_ts_ms BIGINT,
+		rr_ms INTEGER, device_family TEXT, source TEXT, beat_ts_ms BIGINT, utc_day INTEGER)`); err != nil {
+		return err
+	}
+	defer func() {
+		cctx := context.WithoutCancel(ctx)
+		_, _ = e.db.ExecContext(cctx, `DROP TABLE IF EXISTS stage_rr`)
+		_, _ = e.db.ExecContext(cctx, `DROP TABLE IF EXISTS merged_rr`)
+	}()
 	if err := e.appendRR(ctx, rows); err != nil {
 		return err
 	}
@@ -240,7 +264,6 @@ func (e *Engine) writeRRPartition(ctx context.Context, k PartitionKey, rows []RR
 	if err := e.copyTableToParquet(ctx, `SELECT `+rrCols+` FROM merged_rr ORDER BY ts_ms, beat_index`, existing); err != nil {
 		return err
 	}
-	_, _ = e.db.ExecContext(ctx, `DROP TABLE IF EXISTS merged_rr`)
 	return nil
 }
 

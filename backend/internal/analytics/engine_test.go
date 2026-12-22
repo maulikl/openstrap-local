@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/csv"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"openstrap-local/internal/model"
 	"openstrap-local/internal/sqlguard"
@@ -675,6 +677,417 @@ func TestSQLWorkbenchQueriesSchemaPresetsExports(t *testing.T) {
 	if _, err := eng.ExportParquet(ctx, `DESCRIBE onehz`); err == nil {
 		t.Fatal("Parquet export should reject non-SELECT statements")
 	}
+}
+
+func TestRefreshMetaLargeBudgetAndParquetStageCleanup(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := openTestEngine(t)
+
+	const (
+		numDays       = 210
+		numSessions   = 250
+		numBattery    = 2100
+		numEvents     = 5100
+		metricsPerDay = 4
+	)
+	baseSec := testBaseMs / 1000
+
+	tx, err := st.DB().Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	// Day results: 210 rows, including all-NULL metrics and text on day zero.
+	dayStmt, err := tx.Prepare(`INSERT INTO day_results
+		(day_id,algo_version,payload_json,window_json,computed_at,finalized,skipped,partial,imported,
+		 rhr,rmssd,readiness,source,device_family) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metricStmt, err := tx.Prepare(`INSERT INTO metric_series (date,key,value) VALUES (?,?,?)`)
+	if err != nil {
+		dayStmt.Close()
+		t.Fatal(err)
+	}
+	for i := 0; i < numDays; i++ {
+		date := time.UnixMilli(testBaseMs + int64(i)*86400000).UTC().Format("2006-01-02")
+		flag := func(mod int) int {
+			if i%mod == 0 {
+				return 1
+			}
+			return 0
+		}
+		var rhr, rmssd, readiness, source, deviceFamily any
+		if i > 0 {
+			rhr, rmssd, readiness = 50.0+float64(i%5), 40.0+float64(i%7), 70.0+float64(i%3)
+			source, deviceFamily = "band", "gen5"
+		}
+		if _, err := dayStmt.Exec(date, 141, fmt.Sprintf(`{"date":%q}`, date), "{}", 1000+i,
+			flag(2), flag(5), flag(7), flag(3),
+			rhr, rmssd, readiness, source, deviceFamily); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"readiness", "rmssd", "rhr", "stress"} {
+			var val any
+			switch key {
+			case "readiness":
+				val = 70.0 + float64(i%5)
+			case "rmssd":
+				if i > 0 {
+					val = 50.0 + float64(i%7)
+				}
+			case "rhr":
+				if i%2 == 0 {
+					val = 55.0 + float64(i%3)
+				}
+			case "stress":
+				if i%4 != 0 {
+					val = 20.0 + float64(i%4)
+				}
+			}
+			if _, err := metricStmt.Exec(date, key, val); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dayStmt.Close()
+	metricStmt.Close()
+
+	sessionStmt, err := tx.Prepare(`INSERT INTO sessions
+		(id,start_ts,end_ts,type,status,duration_min,strain,calories,max_hr,avg_hr,source,device_family)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < numSessions; i++ {
+		start := baseSec + int64(i)*3600
+		var end, dur, strain, cal, maxHR, avgHR, devFamily any
+		if i > 0 {
+			end = start + 1800
+			dur = 30.0 + float64(i%10)
+			strain = 8.5 + float64(i%4)
+			cal = 300.0 + float64(i%50)
+			maxHR = 170.0 + float64(i%10)
+			avgHR = 140.0 + float64(i%10)
+			devFamily = "gen5"
+		}
+		if _, err := sessionStmt.Exec(fmt.Sprintf("sess-%d", i), start, end, "run", "recorded",
+			dur, strain, cal, maxHR, avgHR, "band", devFamily); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessionStmt.Close()
+
+	batteryStmt, err := tx.Prepare(`INSERT INTO band_battery
+		(device_id,ts,battery_pct,charging,wrist_on,source) VALUES (?,?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < numBattery; i++ {
+		ts := baseSec + int64(i)*60
+		var pct, charging, wristOn any
+		if i > 0 {
+			pct = 80.0 + float64(i%20)*0.5
+			charging = i % 6
+			wristOn = i % 2
+		}
+		if _, err := batteryStmt.Exec("dev1", ts, pct, charging, wristOn, "band"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batteryStmt.Close()
+
+	eventStmt, err := tx.Prepare(`INSERT INTO band_events
+		(device_id,hex,event_id,name,ts,payload_json,captured_at) VALUES (?,?,?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < numEvents; i++ {
+		payload := ""
+		if i > 0 {
+			payload = fmt.Sprintf(`{"i":%d}`, i)
+		}
+		if _, err := eventStmt.Exec("dev1", fmt.Sprintf("h%x", i), i,
+			fmt.Sprintf("evt-%d", i%10), baseSec+int64(i), payload, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventStmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng.RefreshMeta(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	// A second refresh replaces the existing target tables cleanly.
+	if err := eng.RefreshMeta(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+
+	mustCount := func(sql string, want int64) {
+		t.Helper()
+		res, err := eng.Query(ctx, sql, 10)
+		if err != nil || res.RowCount != 1 || toI64(t, res.Rows[0][0]) != want {
+			t.Fatalf("query %q = %+v, %v; want %d", sql, res, err, want)
+		}
+	}
+	mustCount(`SELECT COUNT(*) FROM daily_metrics`, numDays)
+	mustCount(`SELECT COUNT(*) FROM day_results`, numDays)
+	mustCount(`SELECT COUNT(*) FROM sessions`, numSessions)
+	mustCount(`SELECT COUNT(*) FROM band_battery`, numBattery)
+	mustCount(`SELECT COUNT(*) FROM band_events`, numEvents)
+	mustCount(`SELECT COUNT(*) FROM metric_series`, numDays*metricsPerDay)
+
+	assertNoStageOrMerged := func() {
+		t.Helper()
+		rows, err := eng.db.QueryContext(ctx, `SELECT table_name FROM information_schema.tables
+			WHERE table_schema='main' AND (table_name LIKE 'stage_%' OR table_name LIKE 'merged_%')`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var leftovers []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			leftovers = append(leftovers, name)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(leftovers) != 0 {
+			t.Fatalf("temporary DuckDB tables left behind: %v", leftovers)
+		}
+	}
+	assertNoStageOrMerged()
+
+	// Daily metrics preserve NULL metrics and boolean flags.
+	res, err := eng.Query(ctx, `SELECT readiness, rmssd, rhr, imported, finalized
+		FROM daily_metrics WHERE date='2026-01-05'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approx(t, "daily readiness", res.Rows[0][0].(float64), 70, 1e-9)
+	if res.Rows[0][1] != nil {
+		t.Fatalf("daily_metrics NULL rmssd not preserved: %#v", res.Rows[0])
+	}
+	if toI64(t, res.Rows[0][2]) != 55 {
+		t.Fatalf("daily_metrics rhr = %#v, want 55", res.Rows[0][2])
+	}
+	if res.Rows[0][3] != true || res.Rows[0][4] != true {
+		t.Fatalf("daily_metrics booleans = %#v", res.Rows[0][3:5])
+	}
+	res, err = eng.Query(ctx, `SELECT rmssd, rhr FROM daily_metrics WHERE date='2026-01-06'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rows[0][0] == nil || res.Rows[0][1] != nil {
+		t.Fatalf("daily_metrics day1 values = %#v, want rmssd set and rhr NULL", res.Rows[0])
+	}
+
+	// day_results preserves NULL metrics and NULL text columns.
+	res, err = eng.Query(ctx, `SELECT algo_version, finalized, skipped, partial, imported,
+		rhr, rmssd, readiness, source, device_family
+		FROM day_results WHERE day_id='2026-01-05' AND algo_version=141`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toI64(t, res.Rows[0][0]) != 141 {
+		t.Fatalf("day_results algo_version = %v", res.Rows[0][0])
+	}
+	for i := 1; i <= 4; i++ {
+		if res.Rows[0][i] != true {
+			t.Fatalf("day_results flag %d = %#v, want true", i, res.Rows[0][i])
+		}
+	}
+	for i := 5; i <= 9; i++ {
+		if res.Rows[0][i] != nil {
+			t.Fatalf("day_results NULL column %d = %#v", i, res.Rows[0][i])
+		}
+	}
+	res, err = eng.Query(ctx, `SELECT finalized, imported, rhr, source, device_family
+		FROM day_results WHERE day_id='2026-01-06' AND algo_version=141`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rows[0][0] != false || res.Rows[0][1] != false ||
+		res.Rows[0][2] == nil || res.Rows[0][3] != "band" || res.Rows[0][4] != "gen5" {
+		t.Fatalf("day_results day1 = %#v", res.Rows[0])
+	}
+
+	// Sessions preserve timestamp conversion, date derivation and NULLs.
+	res, err = eng.Query(ctx, `SELECT date, start_ts_ms, end_ts_ms, duration_min, strain, calories,
+		max_hr, avg_hr, source, device_family FROM sessions WHERE id='sess-0'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rows[0][0] != "2026-01-05" || toI64(t, res.Rows[0][1]) != testBaseMs {
+		t.Fatalf("session date/start = %#v", res.Rows[0][:2])
+	}
+	for i := 2; i <= 7; i++ {
+		if res.Rows[0][i] != nil {
+			t.Fatalf("session NULL column %d = %#v", i, res.Rows[0][i])
+		}
+	}
+	if res.Rows[0][8] != "band" || res.Rows[0][9] != nil {
+		t.Fatalf("session source/device_family = %#v", res.Rows[0][8:10])
+	}
+	res, err = eng.Query(ctx, `SELECT end_ts_ms, duration_min, device_family FROM sessions WHERE id='sess-1'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toI64(t, res.Rows[0][0]) != (baseSec+3600+1800)*1000 || res.Rows[0][1] == nil || res.Rows[0][2] != "gen5" {
+		t.Fatalf("session sess-1 = %#v", res.Rows[0])
+	}
+
+	// Battery and band events preserve ts*1000 conversion and NULLs.
+	res, err = eng.Query(ctx, `SELECT ts_ms, battery_pct, charging, wrist_on, source
+		FROM band_battery ORDER BY ts_ms LIMIT 1`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toI64(t, res.Rows[0][0]) != baseSec*1000 || res.Rows[0][1] != nil ||
+		res.Rows[0][2] != nil || res.Rows[0][3] != nil || res.Rows[0][4] != "band" {
+		t.Fatalf("battery first row = %#v", res.Rows[0])
+	}
+	res, err = eng.Query(ctx, fmt.Sprintf(`SELECT battery_pct, charging, wrist_on
+		FROM band_battery WHERE ts_ms=%d`, (baseSec+60)*1000), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approx(t, "battery_pct", res.Rows[0][0].(float64), 80.5, 1e-9)
+	if toI64(t, res.Rows[0][1]) != 1 || toI64(t, res.Rows[0][2]) != 1 {
+		t.Fatalf("battery row 1 = %#v", res.Rows[0])
+	}
+	res, err = eng.Query(ctx, `SELECT ts_ms, name, payload_json, event_id
+		FROM band_events ORDER BY event_id LIMIT 2`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toI64(t, res.Rows[0][0]) != baseSec*1000 || res.Rows[0][1] != "evt-0" ||
+		res.Rows[0][2] != "" || toI64(t, res.Rows[0][3]) != 0 {
+		t.Fatalf("event row 0 = %#v", res.Rows[0])
+	}
+	if res.Rows[1][2] != `{"i":1}` {
+		t.Fatalf("event row 1 payload = %#v", res.Rows[1][2])
+	}
+
+	// metric_series preserves NULL values.
+	res, err = eng.Query(ctx, `SELECT value FROM metric_series
+		WHERE date='2026-01-05' AND key='rmssd'`, 10)
+	if err != nil || res.RowCount != 1 || res.Rows[0][0] != nil {
+		t.Fatalf("metric_series NULL = %+v, %v", res, err)
+	}
+	res, err = eng.Query(ctx, `SELECT value FROM metric_series
+		WHERE date='2026-01-05' AND key='readiness'`, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approx(t, "metric_series readiness", res.Rows[0][0].(float64), 70, 1e-9)
+
+	// --- Parquet partition writes release stage/merged tables per call ---
+	mkOneHz := func(device string, startMs int64, n int) []OneHzRow {
+		out := make([]OneHzRow, 0, n)
+		for i := 0; i < n; i++ {
+			ts := startMs + int64(i)*1000
+			out = append(out, OneHzRow{
+				DeviceID: device, TsMs: ts, RecTs: ts / 1000,
+				Counter: ptrI(int64(i)), Hr: ptrI(int64(60 + i%20)),
+				Ax: ptrF(0.1), Ay: ptrF(-0.2), Az: ptrF(0.98),
+				SkinTempC: ptrF(33 + float64(i%5)*0.5), DynAccelG: ptrF(0.2),
+				SignalQualityLogvar: ptrF(-3.5), BandSleepState: ptrI(1),
+				StepCount: ptrI(int64(100 + i)), DeviceFamily: "gen5",
+				Source: "band", UTCDay: ts / 86400000,
+			})
+		}
+		return out
+	}
+	mkRR := func(device string, startMs int64, n int) []RRRow {
+		out := make([]RRRow, 0, n)
+		for i := 0; i < n; i++ {
+			ts := startMs + int64(i)*1000
+			out = append(out, RRRow{
+				DeviceID: device, TsMs: ts, RecTs: ts / 1000,
+				BeatIndex: int64(i), RRMs: ptrI(int64(800 + i%100)),
+				RRTSMs: ptrI(ts + int64(800+i%100)), DeviceFamily: "gen5",
+				Source: "band", BeatTSMs: ptrI(ts), UTCDay: ts / 86400000,
+			})
+		}
+		return out
+	}
+
+	day := testBaseMs / 86400000
+	key1 := PartitionKey{DeviceID: "dev1", UTCDay: day, Date: "2026-01-05"}
+	key2 := PartitionKey{DeviceID: "dev1", UTCDay: day + 1, Date: "2026-01-06"}
+	keyDev2 := PartitionKey{DeviceID: "dev2", UTCDay: day, Date: "2026-01-05"}
+
+	if n, err := eng.WriteOneHzPartitions(ctx, map[PartitionKey][]OneHzRow{
+		key1: mkOneHz("dev1", testBaseMs, 60),
+	}); err != nil || n != 60 {
+		t.Fatalf("WriteOneHzPartitions call 1 = %d, %v", n, err)
+	}
+	assertNoStageOrMerged()
+	if n, err := eng.WriteOneHzPartitions(ctx, map[PartitionKey][]OneHzRow{
+		key1: mkOneHz("dev1", testBaseMs+60000, 30),
+	}); err != nil || n != 30 {
+		t.Fatalf("WriteOneHzPartitions call 2 = %d, %v", n, err)
+	}
+	assertNoStageOrMerged()
+	if n, err := eng.WriteOneHzPartitions(ctx, map[PartitionKey][]OneHzRow{
+		key2:    mkOneHz("dev1", testBaseMs+86400000, 40),
+		keyDev2: mkOneHz("dev2", testBaseMs, 20),
+	}); err != nil || n != 60 {
+		t.Fatalf("WriteOneHzPartitions call 3 = %d, %v", n, err)
+	}
+	assertNoStageOrMerged()
+
+	rrKey1 := mkRR("dev1", testBaseMs, 10)
+	if n, err := eng.WriteRRPartitions(ctx, map[PartitionKey][]RRRow{key1: rrKey1}); err != nil || n != 10 {
+		t.Fatalf("WriteRRPartitions call 1 = %d, %v", n, err)
+	}
+	assertNoStageOrMerged()
+	if n, err := eng.WriteRRPartitions(ctx, map[PartitionKey][]RRRow{key1: rrKey1}); err != nil || n != 10 {
+		t.Fatalf("WriteRRPartitions call 2 = %d, %v", n, err)
+	}
+	assertNoStageOrMerged()
+	if n, err := eng.WriteRRPartitions(ctx, map[PartitionKey][]RRRow{
+		key2:    mkRR("dev1", testBaseMs+86400000, 5),
+		keyDev2: mkRR("dev2", testBaseMs, 6),
+	}); err != nil || n != 11 {
+		t.Fatalf("WriteRRPartitions call 3 = %d, %v", n, err)
+	}
+	assertNoStageOrMerged()
+
+	mustCount(`SELECT COUNT(*) FROM onehz`, 150)
+	mustCount(`SELECT COUNT(*) FROM rr`, 21)
+	mustCount(`SELECT COUNT(*) FROM one_min`, 4)
+
+	schema, err := eng.Schema(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCounts := map[string]int64{
+		"onehz": 150, "rr": 21, "one_min": 4,
+		"daily_metrics": numDays, "day_results": numDays, "sessions": numSessions,
+		"band_battery": numBattery, "band_events": numEvents,
+		"metric_series": numDays * metricsPerDay,
+	}
+	if len(schema) != len(wantCounts) {
+		t.Fatalf("Schema len = %d, want %d", len(schema), len(wantCounts))
+	}
+	for _, ti := range schema {
+		if want, ok := wantCounts[ti.Name]; !ok || ti.RowCount != want {
+			t.Errorf("Schema %s rowCount = %d, want %d", ti.Name, ti.RowCount, want)
+		}
+		if len(ti.Columns) == 0 {
+			t.Errorf("Schema %s has no columns", ti.Name)
+		}
+	}
+	assertNoStageOrMerged()
 }
 
 func sessionModel(id string, start, end int64, typ string, dur, strain, maxHR float64) model.Session {

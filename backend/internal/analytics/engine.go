@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	duckdb "github.com/duckdb/duckdb-go/v2"
 
 	"openstrap-local/internal/sqlguard"
 	"openstrap-local/internal/store"
@@ -36,11 +39,13 @@ type Engine struct {
 
 // Open initialises DuckDB with a 1.5 GB / 4 thread cap.
 func Open(dataDir string) (*Engine, error) {
+	tmpDir := filepath.Join(dataDir, "tmp", "duckdb")
 	for _, d := range []string{
 		filepath.Join(dataDir, "parquet", "onehz"),
 		filepath.Join(dataDir, "parquet", "rr"),
 		filepath.Join(dataDir, "parquet", "rollups", "one_min"),
 		filepath.Join(dataDir, "tmp"),
+		tmpDir,
 	} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -67,11 +72,17 @@ func Open(dataDir string) (*Engine, error) {
 			log.Printf("duckdb: setting %q not applied: %v", q, err)
 		}
 	}
-	if _, err := db.Exec(`SET memory_limit='1.5GB'`); err != nil {
+	if _, err := db.Exec(`SET temp_directory=` + sqlString(tmpDir)); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(`SET threads=4`); err != nil {
+	memLimit := duckDBMemoryLimit()
+	if _, err := db.Exec(`SET memory_limit=` + sqlString(memLimit)); err != nil {
+		db.Close()
+		return nil, err
+	}
+	threads := duckDBThreads()
+	if _, err := db.Exec(fmt.Sprintf(`SET threads=%d`, threads)); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -89,6 +100,57 @@ func Open(dataDir string) (*Engine, error) {
 	}
 	e.ready = true
 	return e, nil
+}
+
+// duckDBMemoryLimit returns a validated DuckDB memory_limit value, defaulting
+// to 1.5GB when DUCKDB_MEMORY_LIMIT is unset or invalid.
+func duckDBMemoryLimit() string {
+	const def = "1.5GB"
+	raw := strings.TrimSpace(os.Getenv("DUCKDB_MEMORY_LIMIT"))
+	if raw == "" {
+		return def
+	}
+	// Accept sizes such as 1.5GB, 512MB, 2GiB, 1024MiB, or a plain byte count.
+	i := 0
+	for i < len(raw) && ((raw[i] >= '0' && raw[i] <= '9') || raw[i] == '.') {
+		i++
+	}
+	if i == 0 || i > len(raw)-1 {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 && !math.IsInf(v, 0) && !math.IsNaN(v) {
+			return raw
+		}
+		log.Printf("duckdb: ignoring invalid DUCKDB_MEMORY_LIMIT %q", raw)
+		return def
+	}
+	num := raw[:i]
+	unit := strings.ToUpper(raw[i:])
+	switch unit {
+	case "B", "KB", "MB", "GB", "TB", "KIB", "MIB", "GIB", "TIB":
+	default:
+		log.Printf("duckdb: ignoring invalid DUCKDB_MEMORY_LIMIT %q", raw)
+		return def
+	}
+	if v, err := strconv.ParseFloat(num, 64); err != nil || v <= 0 || math.IsInf(v, 0) || math.IsNaN(v) {
+		log.Printf("duckdb: ignoring invalid DUCKDB_MEMORY_LIMIT %q", raw)
+		return def
+	}
+	return num + unit
+}
+
+// duckDBThreads returns a validated positive DuckDB thread count, defaulting
+// to 4 when DUCKDB_THREADS is unset or invalid.
+func duckDBThreads() int {
+	const def = 4
+	raw := strings.TrimSpace(os.Getenv("DUCKDB_THREADS"))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		log.Printf("duckdb: ignoring invalid DUCKDB_THREADS %q", raw)
+		return def
+	}
+	return n
 }
 
 // Close releases DuckDB.
@@ -119,35 +181,6 @@ func (e *Engine) createStaging() error {
 			skin_temp_min DOUBLE, skin_temp_max DOUBLE, skin_temp_mean DOUBLE, skin_temp_count BIGINT,
 			dyn_accel_mean DOUBLE, dyn_accel_max DOUBLE, signal_quality_mean DOUBLE,
 			steps_last BIGINT, sleep_state_last INTEGER)`,
-		`CREATE TABLE IF NOT EXISTS stage_onehz (
-			device_id TEXT, ts_ms BIGINT, rec_ts BIGINT, counter BIGINT, hr INTEGER,
-			ax DOUBLE, ay DOUBLE, az DOUBLE, spo2_red_raw INTEGER, spo2_ir_raw INTEGER,
-			skin_temp_raw INTEGER, step_count INTEGER, step_cadence INTEGER, activity_class INTEGER,
-			skin_temp_c DOUBLE, on_wrist INTEGER, hr_valid INTEGER, hr_alt INTEGER, ambient_raw INTEGER,
-			device_family TEXT, source TEXT, temp_ch2_c DOUBLE, temp_ch3_c DOUBLE,
-			signal_quality_logvar DOUBLE, dyn_accel_g DOUBLE, ts_subsec INTEGER,
-			band_sleep_state INTEGER, dev_rmssd_ms DOUBLE, dev_resp_brpm DOUBLE, utc_day INTEGER)`,
-		`CREATE TABLE IF NOT EXISTS stage_rr (
-			device_id TEXT, ts_ms BIGINT, rec_ts BIGINT, beat_index INTEGER, rr_ts_ms BIGINT,
-			rr_ms INTEGER, device_family TEXT, source TEXT, beat_ts_ms BIGINT, utc_day INTEGER)`,
-		`CREATE TABLE IF NOT EXISTS stage_daily (
-			date TEXT, algo_version BIGINT, source TEXT, device_family TEXT,
-			imported BOOLEAN, finalized BOOLEAN, partial BOOLEAN, skipped BOOLEAN,
-			readiness DOUBLE, rmssd DOUBLE, rhr DOUBLE, strain DOUBLE, tst_min DOUBLE,
-			efficiency DOUBLE, resp_rate DOUBLE, spo2 DOUBLE, calories_total DOUBLE,
-			rem_min DOUBLE, deep_min DOUBLE, light_min DOUBLE, stress DOUBLE, sdnn DOUBLE,
-			ln_rmssd DOUBLE, skin_temp_adc DOUBLE, sleep_need_min DOUBLE)`,
-		`CREATE TABLE IF NOT EXISTS stage_day_results (
-			day_id TEXT, algo_version BIGINT, payload_json TEXT, window_json TEXT, computed_at BIGINT,
-			finalized BOOLEAN, skipped BOOLEAN, partial BOOLEAN, imported BOOLEAN,
-			rhr DOUBLE, rmssd DOUBLE, readiness DOUBLE, source TEXT, device_family TEXT)`,
-		`CREATE TABLE IF NOT EXISTS stage_sessions (
-			id TEXT, date TEXT, start_ts_ms BIGINT, end_ts_ms BIGINT, type TEXT, status TEXT,
-			duration_min DOUBLE, strain DOUBLE, calories DOUBLE, max_hr DOUBLE, avg_hr DOUBLE,
-			source TEXT, device_family TEXT)`,
-		`CREATE TABLE IF NOT EXISTS stage_battery (device_id TEXT, ts_ms BIGINT, battery_pct DOUBLE, charging BIGINT, wrist_on BIGINT, source TEXT)`,
-		`CREATE TABLE IF NOT EXISTS stage_events (device_id TEXT, ts_ms BIGINT, name TEXT, payload_json TEXT, event_id BIGINT)`,
-		`CREATE TABLE IF NOT EXISTS stage_metric_series (date TEXT, key TEXT, value DOUBLE)`,
 	}
 	for _, q := range stmts {
 		if _, err := e.db.Exec(q); err != nil {
@@ -225,114 +258,258 @@ func (e *Engine) RefreshMeta(ctx context.Context, st *store.Store) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	stageTables := []string{
+		"stage_daily", "stage_day_results", "stage_sessions",
+		"stage_battery", "stage_events", "stage_metric_series",
+	}
+	defer func() {
+		cctx := context.WithoutCancel(ctx)
+		for _, t := range stageTables {
+			_, _ = e.db.ExecContext(cctx, `DROP TABLE IF EXISTS `+t)
+		}
+	}()
+
+	// daily_metrics wide
+	if err := e.createMetaStage(ctx, "stage_daily", `CREATE TABLE stage_daily (
+		date TEXT, algo_version BIGINT, source TEXT, device_family TEXT,
+		imported BOOLEAN, finalized BOOLEAN, partial BOOLEAN, skipped BOOLEAN,
+		readiness DOUBLE, rmssd DOUBLE, rhr DOUBLE, strain DOUBLE, tst_min DOUBLE,
+		efficiency DOUBLE, resp_rate DOUBLE, spo2 DOUBLE, calories_total DOUBLE,
+		rem_min DOUBLE, deep_min DOUBLE, light_min DOUBLE, stress DOUBLE, sdnn DOUBLE,
+		ln_rmssd DOUBLE, skin_temp_adc DOUBLE, sleep_need_min DOUBLE)`); err != nil {
+		return err
+	}
+	if len(days) > 0 {
+		if err := e.withAppender(ctx, "stage_daily", func(app *duckdb.Appender) error {
+			for _, d := range days {
+				vals := []driver.Value{
+					d.Date, d.AlgoVersion, d.Source, d.DeviceFamily,
+					d.Imported, d.Finalized, d.Partial, d.Skipped,
+					metaFloat(d.Get("readiness")), metaFloat(d.Get("rmssd")), metaFloat(d.Get("rhr")),
+					metaFloat(d.Get("strain")), metaFloat(d.Get("tst_min")), metaFloat(d.Get("efficiency")),
+					metaFloat(d.Get("resp_rate")), metaFloat(d.Get("spo2")), metaFloat(d.Get("calories_total")),
+					metaFloat(d.Get("rem_min")), metaFloat(d.Get("deep_min")), metaFloat(d.Get("light_min")),
+					metaFloat(d.Get("stress")), metaFloat(d.Get("sdnn")), metaFloat(d.Get("ln_rmssd")),
+					metaFloat(d.Get("skin_temp_adc")), metaFloat(d.Get("sleep_need_min")),
+				}
+				if err := app.AppendRow(vals...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	if err := e.createMetaStage(ctx, "stage_day_results", `CREATE TABLE stage_day_results (
+		day_id TEXT, algo_version BIGINT, payload_json TEXT, window_json TEXT, computed_at BIGINT,
+		finalized BOOLEAN, skipped BOOLEAN, partial BOOLEAN, imported BOOLEAN,
+		rhr DOUBLE, rmssd DOUBLE, readiness DOUBLE, source TEXT, device_family TEXT)`); err != nil {
+		return err
+	}
+	if err := e.appendMetaQuery(ctx, st, "stage_day_results",
+		`SELECT day_id,algo_version,payload_json,window_json,computed_at,finalized,skipped,partial,imported,rhr,rmssd,readiness,source,device_family FROM day_results`,
+		func(rows *sql.Rows) ([]driver.Value, error) {
+			var dayID, payload, window, source, deviceFamily sql.NullString
+			var algo, computed, finalized, skipped, partial, imported sql.NullInt64
+			var rhr, rmssd, readiness sql.NullFloat64
+			if err := rows.Scan(&dayID, &algo, &payload, &window, &computed,
+				&finalized, &skipped, &partial, &imported, &rhr, &rmssd, &readiness, &source, &deviceFamily); err != nil {
+				return nil, err
+			}
+			return []driver.Value{
+				metaNullString(dayID), metaNullInt64(algo), metaNullString(payload), metaNullString(window),
+				metaNullInt64(computed), metaNullBool(finalized), metaNullBool(skipped), metaNullBool(partial),
+				metaNullBool(imported), metaNullFloat64(rhr), metaNullFloat64(rmssd), metaNullFloat64(readiness),
+				metaNullString(source), metaNullString(deviceFamily),
+			}, nil
+		}); err != nil {
+		return err
+	}
+
+	if err := e.createMetaStage(ctx, "stage_sessions", `CREATE TABLE stage_sessions (
+		id TEXT, date TEXT, start_ts_ms BIGINT, end_ts_ms BIGINT, type TEXT, status TEXT,
+		duration_min DOUBLE, strain DOUBLE, calories DOUBLE, max_hr DOUBLE, avg_hr DOUBLE,
+		source TEXT, device_family TEXT)`); err != nil {
+		return err
+	}
+	if err := e.appendMetaQuery(ctx, st, "stage_sessions",
+		`SELECT id, date(start_ts,'unixepoch') AS date, start_ts*1000, end_ts*1000, type, status,
+			duration_min, strain, calories, max_hr, avg_hr, source, device_family FROM sessions`,
+		func(rows *sql.Rows) ([]driver.Value, error) {
+			var id, date, typ, status, source, deviceFamily sql.NullString
+			var startMs, endMs sql.NullInt64
+			var dur, strain, calories, maxHR, avgHR sql.NullFloat64
+			if err := rows.Scan(&id, &date, &startMs, &endMs, &typ, &status,
+				&dur, &strain, &calories, &maxHR, &avgHR, &source, &deviceFamily); err != nil {
+				return nil, err
+			}
+			return []driver.Value{
+				metaNullString(id), metaNullString(date), metaNullInt64(startMs), metaNullInt64(endMs),
+				metaNullString(typ), metaNullString(status), metaNullFloat64(dur), metaNullFloat64(strain),
+				metaNullFloat64(calories), metaNullFloat64(maxHR), metaNullFloat64(avgHR),
+				metaNullString(source), metaNullString(deviceFamily),
+			}, nil
+		}); err != nil {
+		return err
+	}
+
+	if err := e.createMetaStage(ctx, "stage_battery", `CREATE TABLE stage_battery (
+		device_id TEXT, ts_ms BIGINT, battery_pct DOUBLE, charging BIGINT, wrist_on BIGINT, source TEXT)`); err != nil {
+		return err
+	}
+	if err := e.appendMetaQuery(ctx, st, "stage_battery",
+		`SELECT device_id, ts*1000, battery_pct, charging, wrist_on, source FROM band_battery`,
+		func(rows *sql.Rows) ([]driver.Value, error) {
+			var deviceID, source sql.NullString
+			var tsMs, charging, wristOn sql.NullInt64
+			var pct sql.NullFloat64
+			if err := rows.Scan(&deviceID, &tsMs, &pct, &charging, &wristOn, &source); err != nil {
+				return nil, err
+			}
+			return []driver.Value{
+				metaNullString(deviceID), metaNullInt64(tsMs), metaNullFloat64(pct),
+				metaNullInt64(charging), metaNullInt64(wristOn), metaNullString(source),
+			}, nil
+		}); err != nil {
+		return err
+	}
+
+	if err := e.createMetaStage(ctx, "stage_events", `CREATE TABLE stage_events (
+		device_id TEXT, ts_ms BIGINT, name TEXT, payload_json TEXT, event_id BIGINT)`); err != nil {
+		return err
+	}
+	if err := e.appendMetaQuery(ctx, st, "stage_events",
+		`SELECT device_id, ts*1000, name, payload_json, event_id FROM band_events`,
+		func(rows *sql.Rows) ([]driver.Value, error) {
+			var deviceID, name, payload sql.NullString
+			var tsMs, eventID sql.NullInt64
+			if err := rows.Scan(&deviceID, &tsMs, &name, &payload, &eventID); err != nil {
+				return nil, err
+			}
+			return []driver.Value{
+				metaNullString(deviceID), metaNullInt64(tsMs), metaNullString(name),
+				metaNullString(payload), metaNullInt64(eventID),
+			}, nil
+		}); err != nil {
+		return err
+	}
+
+	if err := e.createMetaStage(ctx, "stage_metric_series", `CREATE TABLE stage_metric_series (
+		date TEXT, key TEXT, value DOUBLE)`); err != nil {
+		return err
+	}
+	if err := e.appendMetaQuery(ctx, st, "stage_metric_series",
+		`SELECT date,key,value FROM metric_series`,
+		func(rows *sql.Rows) ([]driver.Value, error) {
+			var date, key sql.NullString
+			var value sql.NullFloat64
+			if err := rows.Scan(&date, &key, &value); err != nil {
+				return nil, err
+			}
+			return []driver.Value{
+				metaNullString(date), metaNullString(key), metaNullFloat64(value),
+			}, nil
+		}); err != nil {
+		return err
+	}
+
 	tx, err := e.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	clear := []string{"stage_daily", "stage_day_results", "stage_sessions", "stage_battery", "stage_events", "stage_metric_series"}
-	for _, t := range clear {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+t); err != nil {
+	swaps := []struct {
+		stage, target string
+	}{
+		{"stage_daily", "daily_metrics"},
+		{"stage_day_results", "day_results"},
+		{"stage_sessions", "sessions"},
+		{"stage_battery", "band_battery"},
+		{"stage_events", "band_events"},
+		{"stage_metric_series", "metric_series"},
+	}
+	for _, s := range swaps {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+s.target); err != nil {
 			return err
 		}
-	}
-	// daily_metrics wide
-	dailyStmt, err := tx.PrepareContext(ctx, `INSERT INTO stage_daily VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	for _, d := range days {
-		f := func(k string) any { return nullable(d.Get(k)) }
-		if _, err := dailyStmt.ExecContext(ctx, d.Date, d.AlgoVersion, d.Source, d.DeviceFamily,
-			d.Imported, d.Finalized, d.Partial, d.Skipped,
-			f("readiness"), f("rmssd"), f("rhr"), f("strain"), f("tst_min"), f("efficiency"),
-			f("resp_rate"), f("spo2"), f("calories_total"), f("rem_min"), f("deep_min"),
-			f("light_min"), f("stress"), f("sdnn"), f("ln_rmssd"), f("skin_temp_adc"), f("sleep_need_min")); err != nil {
-			dailyStmt.Close()
-			return err
-		}
-	}
-	dailyStmt.Close()
-
-	if err := copyMetaRows(ctx, tx, st.DB(), `INSERT INTO stage_day_results VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		`SELECT day_id,algo_version,payload_json,window_json,computed_at,finalized,skipped,partial,imported,rhr,rmssd,readiness,source,device_family FROM day_results`); err != nil {
-		return err
-	}
-	if err := copyMetaRows(ctx, tx, st.DB(), `INSERT INTO stage_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		`SELECT id, date(start_ts,'unixepoch') AS date, start_ts*1000, end_ts*1000, type, status,
-			duration_min, strain, calories, max_hr, avg_hr, source, device_family FROM sessions`); err != nil {
-		return err
-	}
-	if err := copyMetaRows(ctx, tx, st.DB(), `INSERT INTO stage_battery VALUES (?,?,?,?,?,?)`,
-		`SELECT device_id, ts*1000, battery_pct, charging, wrist_on, source FROM band_battery`); err != nil {
-		return err
-	}
-	if err := copyMetaRows(ctx, tx, st.DB(), `INSERT INTO stage_events VALUES (?,?,?,?,?)`,
-		`SELECT device_id, ts*1000, name, payload_json, event_id FROM band_events`); err != nil {
-		return err
-	}
-	if err := copyMetaRows(ctx, tx, st.DB(), `INSERT INTO stage_metric_series VALUES (?,?,?)`,
-		`SELECT date,key,value FROM metric_series`); err != nil {
-		return err
-	}
-	creates := []string{
-		`CREATE OR REPLACE TABLE daily_metrics AS SELECT * FROM stage_daily`,
-		`CREATE OR REPLACE TABLE day_results AS SELECT * FROM stage_day_results`,
-		`CREATE OR REPLACE TABLE sessions AS SELECT * FROM stage_sessions`,
-		`CREATE OR REPLACE TABLE band_battery AS SELECT * FROM stage_battery`,
-		`CREATE OR REPLACE TABLE band_events AS SELECT * FROM stage_events`,
-		`CREATE OR REPLACE TABLE metric_series AS SELECT * FROM stage_metric_series`,
-	}
-	for _, q := range creates {
-		if _, err := tx.ExecContext(ctx, q); err != nil {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE `+s.stage+` RENAME TO `+s.target); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func nullable(v *float64) any {
-	if v == nil {
-		return nil
+func (e *Engine) createMetaStage(ctx context.Context, name, ddl string) error {
+	if _, err := e.db.ExecContext(ctx, `DROP TABLE IF EXISTS `+name); err != nil {
+		return err
 	}
-	return *v
+	_, err := e.db.ExecContext(ctx, ddl)
+	return err
 }
 
-// copyMetaRows scans src and inserts every row through dstSQL (whose parameter
-// count must match the selected columns).
-func copyMetaRows(ctx context.Context, tx *sql.Tx, src *sql.DB, dstSQL, srcSQL string) error {
-	rows, err := src.QueryContext(ctx, srcSQL)
+// appendMetaQuery streams rows from SQLite through a DuckDB Appender without
+// staging individual INSERT statements.
+func (e *Engine) appendMetaQuery(ctx context.Context, st *store.Store, stage, query string, scan func(*sql.Rows) ([]driver.Value, error)) error {
+	rows, err := st.DB().QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	cols, err := rows.Columns()
-	if err != nil {
-		return err
+	if !rows.Next() {
+		return rows.Err()
 	}
-	holders := make([]string, len(cols))
-	for i := range holders {
-		holders[i] = "?"
-	}
-	stmt, err := tx.PrepareContext(ctx, dstSQL)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for rows.Next() {
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
+	return e.withAppender(ctx, stage, func(app *duckdb.Appender) error {
+		for {
+			vals, err := scan(rows)
+			if err != nil {
+				return err
+			}
+			if err := app.AppendRow(vals...); err != nil {
+				return err
+			}
+			if !rows.Next() {
+				return rows.Err()
+			}
 		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return err
-		}
-		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
-			return err
-		}
+	})
+}
+
+func metaFloat(p *float64) driver.Value {
+	if p == nil {
+		return nil
 	}
-	return rows.Err()
+	return *p
+}
+
+func metaNullString(v sql.NullString) driver.Value {
+	if !v.Valid {
+		return nil
+	}
+	return v.String
+}
+
+func metaNullInt64(v sql.NullInt64) driver.Value {
+	if !v.Valid {
+		return nil
+	}
+	return v.Int64
+}
+
+func metaNullFloat64(v sql.NullFloat64) driver.Value {
+	if !v.Valid {
+		return nil
+	}
+	return v.Float64
+}
+
+func metaNullBool(v sql.NullInt64) driver.Value {
+	if !v.Valid {
+		return nil
+	}
+	return v.Int64 != 0
 }
 
 // TableInfo is one Workbench schema entry.
