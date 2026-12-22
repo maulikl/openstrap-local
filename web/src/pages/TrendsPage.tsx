@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import UPlotChart, { type ChartSeries, type TooltipContent } from '../components/UPlotChart';
+import TrendPill from '../components/TrendPill';
 import { SourceBadge } from '../components/SourceBadge';
 import {
   Button,
@@ -48,6 +49,7 @@ import {
   parseDay,
   titleCase,
 } from '../lib/format';
+import { computeTrendLine, formatTrendPill, type TrendLineResult } from '../lib/trendline';
 import {
   dayValue,
   type Annotation,
@@ -229,6 +231,7 @@ export function trendTooltipFor(
   meta: MetricMeta,
   ma: MaKey,
   idx: number,
+  trend?: TrendLineResult | null,
 ): TooltipContent | null {
   const day = days[idx];
   if (!day) return null;
@@ -245,6 +248,16 @@ export function trendTooltipFor(
       value: formatTrendDisplay(chart.avg[idx] ?? null, meta, true),
       color: `${meta.color}8C`,
     });
+  }
+  if (trend) {
+    const trendValue = trend.values[idx] ?? null;
+    if (trendValue !== null) {
+      rows.push({
+        label: 'Trend',
+        value: formatTrendDisplay(trendValue, meta, true),
+        color: trend.strokeColor,
+      });
+    }
   }
   return {
     title: periodLabel(day.date),
@@ -635,6 +648,7 @@ export function TrendsPage({
   const [compare, setCompare] = useState<CompareKey>('off');
   const [metricPickerOpen, setMetricPickerOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [showTrendLine, setShowTrendLine] = useState(true);
 
   const [showAnnotationForm, setShowAnnotationForm] = useState(false);
   const [annDate, setAnnDate] = useState('');
@@ -703,12 +717,22 @@ export function TrendsPage({
 
   const chart = useMemo(() => buildTrendChart(days, metric, ma), [days, metric, ma]);
 
+  const trend = useMemo(
+    () => computeTrendLine(chart.x, chart.values, { betterDirection: meta.betterDirection }),
+    [chart.x, chart.values, meta.betterDirection],
+  );
+  const trendRate = (v: number) => `${fmtSigned(v, meta.digits, meta.displayUnit ?? meta.unit)}/mo`;
+  const trendPill = trend
+    ? formatTrendPill(trend, { formatRate: trendRate, betterDirection: meta.betterDirection })
+    : null;
+
   const series = useMemo<ChartSeries[]>(() => {
+    const dialDaily = showTrendLine && bucket === 'day';
     const base: ChartSeries[] = [
       {
         label: meta.label,
-        color: meta.color,
-        width: 1.9,
+        color: dialDaily ? `${meta.color}B3` : meta.color,
+        width: dialDaily ? 1.4 : 1.9,
         fill: `${meta.color}0D`,
       },
     ];
@@ -720,12 +744,26 @@ export function TrendsPage({
         dash: [4, 3],
       });
     }
+    if (showTrendLine && trend) {
+      base.push({
+        label: 'Trend',
+        color: trend.strokeColor,
+        width: 2.25,
+        dash: [7, 5],
+      });
+    }
     return base;
-  }, [meta, chart.avg, ma]);
+  }, [meta, chart.avg, ma, showTrendLine, bucket, trend]);
 
   const data = useMemo(
-    () => [chart.x, chart.values, ...(chart.avg ? [chart.avg] : [])] as [number[], ...(number | null)[][]],
-    [chart],
+    () =>
+      [
+        chart.x,
+        chart.values,
+        ...(chart.avg ? [chart.avg] : []),
+        ...(showTrendLine && trend ? [trend.values] : []),
+      ] as [number[], ...(number | null)[][]],
+    [chart, showTrendLine, trend],
   );
 
   const seamMarkers = useMemo(
@@ -774,18 +812,31 @@ export function TrendsPage({
         : `${fmtRawPlain(summary.p10)}–${fmtRawPlain(summary.p90)}${displayUnit ? ` ${displayUnit}` : ''}`
       : DASH;
 
+  const trendCopy =
+    trend && trendPill
+      ? trend.direction === 'steady'
+        ? 'The long-run trend is steady.'
+        : `The long-run trend is ${trendPill.label.toLowerCase()}${
+            trendPill.tone === 'good'
+              ? ' — a helpful direction.'
+              : trendPill.tone === 'watch'
+                ? ' — worth watching.'
+                : '.'
+          }`
+      : '';
   const takeaway =
     summary && summary.count > 0
       ? `${metricName} averaged ${fmtRawSummary(summary.mean, true)} ${rangePhrase(range)}${
           typicalRange !== DASH ? ` (typical range ${typicalRange})` : ''
-        }. ${bucketHint(bucket)} Vertical markers show sensor changes and milestones.`
+        }. ${trendCopy ? `${trendCopy} ` : ''}${bucketHint(bucket)} Vertical markers show sensor changes and milestones.`
       : summary && summary.count === 0
         ? `No ${metricName} readings are recorded ${rangePhrase(range)}.${
             meta.nativeOnly ? ' This sensor metric is still building coverage.' : ''
           }`
         : `Loading ${metricName} readings ${rangePhrase(range)}…`;
 
-  const tooltip = (idx: number): TooltipContent | null => trendTooltipFor(days, chart, meta, ma, idx);
+  const tooltip = (idx: number): TooltipContent | null =>
+    trendTooltipFor(days, chart, meta, ma, idx, showTrendLine ? trend : null);
 
   const comparison = query.data?.comparison ?? null;
   const compareDelta = comparison?.deltas?.[metric] ?? null;
@@ -1032,6 +1083,18 @@ export function TrendsPage({
                 <span className="text-[12px] text-muted">Moving avg</span>
                 <Segmented size="sm" value={ma} onChange={setMa} options={MA_OPTIONS} />
               </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-muted">Trend line</span>
+                <Segmented
+                  size="sm"
+                  value={showTrendLine ? 'on' : 'off'}
+                  onChange={(v) => setShowTrendLine(v === 'on')}
+                  options={[
+                    { value: 'on', label: 'On' },
+                    { value: 'off', label: 'Off' },
+                  ]}
+                />
+              </div>
               <Button variant="secondary" size="sm" onClick={openAnnotationForm} icon={<Plus size={12} />}>
                 Add Milestone
               </Button>
@@ -1154,8 +1217,16 @@ export function TrendsPage({
             {from && resolvedTo ? `${from} → ${resolvedTo}` : 'loading range'}
             {query.isFetching && !query.isLoading ? ' · updating…' : ''}
           </span>
-          <span>
-            {bucket === 'day' ? 'Daily points' : bucket === 'week' ? 'Weekly means' : 'Monthly means'}
+          <span className="inline-flex flex-wrap items-center justify-end gap-2">
+            {showTrendLine && trend ? (
+              <TrendPill
+                trend={trend}
+                options={{ formatRate: trendRate, betterDirection: meta.betterDirection }}
+              />
+            ) : null}
+            <span>
+              {bucket === 'day' ? 'Daily points' : bucket === 'week' ? 'Weekly means' : 'Monthly means'}
+            </span>
           </span>
         </div>
 

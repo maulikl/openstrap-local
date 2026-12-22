@@ -25,6 +25,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import UPlotChart, { type TooltipContent } from '../components/UPlotChart';
+import TrendPill from '../components/TrendPill';
 import { InsightCardView } from '../components/InsightCard';
 import { SourceBadge } from '../components/SourceBadge';
 import { MarkdownReport } from '../components/MarkdownReport';
@@ -77,6 +78,7 @@ import {
   prettyKey,
   titleCase,
 } from '../lib/format';
+import { computeTrendLine } from '../lib/trendline';
 import type {
   AcwrBlock,
   AiConfig,
@@ -450,25 +452,42 @@ function AcwrPanel({ data }: { data: AcwrBlock | null | undefined }) {
     blurb: 'Not enough load history to classify this window.',
   };
 
+  const acuteValues = useMemo(() => series.map((p) => p.acute7d ?? null), [series]);
+
+  const trend = useMemo(
+    () =>
+      computeTrendLine(
+        series.map((p) => dayToSec(p.date)),
+        acuteValues,
+        { betterDirection: 'neutral' },
+      ),
+    [series, acuteValues],
+  );
+
   const chartData = useMemo(
     () =>
       [
         series.map((p) => dayToSec(p.date)),
-        series.map((p) => p.acute7d ?? null),
+        acuteValues,
         series.map((p) => p.chronic28d ?? null),
-      ] as [number[], (number | null)[], (number | null)[]],
-    [series],
+        ...(trend ? [trend.values] : []),
+      ] as [number[], ...(number | null)[][]],
+    [series, acuteValues, trend],
   );
 
   const tooltip = (idx: number): TooltipContent | null => {
     const p = series[idx];
     if (!p) return null;
+    const trendValue = trend?.values[idx] ?? null;
     return {
       title: fmtDayShort(p.date),
       rows: [
         { label: 'Acute 7d', value: fmtNumber(p.acute7d, 1), color: COLORS.orange },
         { label: 'Chronic 28d', value: fmtNumber(p.chronic28d, 1), color: COLORS.indigo },
         { label: 'Ratio', value: fmtNumber(p.ratio, 2) },
+        ...(trendValue !== null
+          ? [{ label: 'Trend', value: fmtNumber(trendValue, 1), color: trend!.strokeColor }]
+          : []),
       ],
     };
   };
@@ -480,11 +499,21 @@ function AcwrPanel({ data }: { data: AcwrBlock | null | undefined }) {
   return (
     <div className="grid gap-4 lg:grid-cols-[1fr_230px]">
       <div>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11.5px] text-muted">Acute vs chronic strain</span>
+          <TrendPill
+            trend={trend}
+            options={{ betterDirection: 'neutral', risingLabel: 'Building', fallingLabel: 'Easing' }}
+          />
+        </div>
         <UPlotChart
           data={chartData}
           series={[
             { label: 'Acute 7d strain', color: COLORS.orange, width: 1.8 },
             { label: 'Chronic 28d strain', color: COLORS.indigo, width: 1.6 },
+            ...(trend
+              ? [{ label: 'Trend', color: trend.strokeColor, width: 1.5, dash: [5, 4] }]
+              : []),
           ]}
           height={212}
           xTick="day"

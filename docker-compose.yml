@@ -19,6 +19,9 @@ services:
       DATA_DIR: "/data"
       STATIC_DIR: "/app/web/dist"
       INBOX_POLL: "${INBOX_POLL:-15s}"
+      # Optional DuckDB resource caps (blank = defaults: 1.5GB memory / 4 threads).
+      DUCKDB_MEMORY_LIMIT: "${DUCKDB_MEMORY_LIMIT:-}"
+      DUCKDB_THREADS: "${DUCKDB_THREADS:-}"
       # Optional shared secret protecting /api/v1/* (health stays public).
       # Leave blank for local-only use; set a long random value before Tailscale/LAN exposure.
       AUTH_TOKEN: "${AUTH_TOKEN:-}"

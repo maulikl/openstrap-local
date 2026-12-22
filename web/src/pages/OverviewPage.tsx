@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import UPlotChart, { type ChartSeries, type TooltipContent } from '../components/UPlotChart';
+import TrendPill from '../components/TrendPill';
 import { SourceBadge } from '../components/SourceBadge';
 import { UploadPanel } from '../components/UploadPanel';
 import {
@@ -51,6 +52,7 @@ import {
   type SleepArchitecture,
   type SlopeResult,
 } from '../lib/types';
+import { computeTrendLine } from '../lib/trendline';
 import type { NavigateOptions, Route } from '../lib/routes';
 
 type OverviewNavigate = (r: Route, opts?: NavigateOptions) => void;
@@ -684,7 +686,13 @@ export function OverviewPage({
     return raw === null ? null : trajMeta.display ? trajMeta.display(raw) : raw;
   });
   const trajX = trajectory.map((row) => dayToSec(row.period.length === 7 ? `${row.period}-01` : row.period));
-  const trajData = [trajX, trajValues] as [number[], (number | null)[]];
+  const trajTrend = computeTrendLine(trajX, trajValues, { betterDirection: trajMeta.betterDirection });
+  const trajUnit = trajMeta.displayUnit ?? trajMeta.unit;
+  const trajTrendRate = (v: number) => `${fmtSigned(v, trajMeta.digits, trajUnit)}/mo`;
+  const trajData = [trajX, trajValues, ...(trajTrend ? [trajTrend.values] : [])] as [
+    number[],
+    ...(number | null)[][],
+  ];
   const trajSeries: ChartSeries[] = [
     {
       label: plainMetricLabel(trajectoryMetric),
@@ -692,11 +700,15 @@ export function OverviewPage({
       width: 2,
       fill: `${trajMeta.color}12`,
     },
+    ...(trajTrend
+      ? [{ label: 'Trend', color: trajTrend.strokeColor, width: 2, dash: [6, 4] as number[] }]
+      : []),
   ];
   const trajTooltip = (idx: number): TooltipContent | null => {
     const row = trajectory[idx];
     if (!row) return null;
     const raw = trajRaw(row);
+    const trendValue = trajTrend?.values[idx] ?? null;
     return {
       title: monthLabel(row.period),
       subtitle: `${row.days} days · ${fmtPct(row.coveragePct, 0)} coverage`,
@@ -706,6 +718,15 @@ export function OverviewPage({
           value: fmtTrajectoryValue(trajectoryMetric, raw, true),
           color: trajMeta.color,
         },
+        ...(trendValue !== null
+          ? [
+              {
+                label: 'Trend',
+                value: `${fmtNumber(trendValue, trajMeta.digits)}${trajUnit ? ` ${trajUnit}` : ''}`,
+                color: trajTrend!.strokeColor,
+              },
+            ]
+          : []),
         { label: 'Sessions', value: fmtCount(row.sessions), color: '#9BA7B8' },
       ],
     };
@@ -861,6 +882,10 @@ export function OverviewPage({
               <p className="mt-1 text-[12.5px] text-muted">Monthly averages across your full history.</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <TrendPill
+                trend={trajTrend}
+                options={{ formatRate: trajTrendRate, betterDirection: trajMeta.betterDirection }}
+              />
               <span className="tnum inline-flex items-center gap-1 rounded-full border border-line bg-raised/60 px-2.5 py-1 text-[11.5px] text-dim">
                 90d vs prior 90d
                 {trajDelta !== null ? ` · ${metricDeltaText(trajectoryMetric, trajDelta)}` : ''}

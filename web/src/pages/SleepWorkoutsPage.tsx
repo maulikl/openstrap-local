@@ -13,7 +13,8 @@ import {
   Waves,
   type LucideIcon,
 } from 'lucide-react';
-import UPlotChart from '../components/UPlotChart';
+import UPlotChart, { type ChartSeries } from '../components/UPlotChart';
+import TrendPill from '../components/TrendPill';
 import { SourceBadge } from '../components/SourceBadge';
 import { SessionDetailDrawer } from '../components/SessionDetailDrawer';
 import {
@@ -43,6 +44,7 @@ import {
   parseDay,
   titleCase,
 } from '../lib/format';
+import { computeTrendLine, type TrendLineResult } from '../lib/trendline';
 import type { SessionTypeSummary, SleepTrendRow } from '../lib/types';
 
 type WindowKey = '30' | '90' | '365' | 'all';
@@ -186,10 +188,12 @@ function fmtStageMin(v: number | null): string {
 
 function SleepStages({
   trend,
+  sleepTrend,
   onSelectDay,
   granularity,
 }: {
   trend: SleepTrendRow[];
+  sleepTrend: TrendLineResult | null;
   onSelectDay: (date: string) => void;
   granularity: string;
 }) {
@@ -206,6 +210,27 @@ function SleepStages({
     };
   });
   const maxTotal = Math.max(1, ...parsed.map((p) => p.total ?? 0));
+  const plotHeight = 178;
+  const linePoints = parsed.map((p, i) => {
+    const raw = rows[i]?.tstMin;
+    const value = typeof raw === 'number' && Number.isFinite(raw) ? raw : p.total;
+    if (value === null || !Number.isFinite(value)) return null;
+    const x = ((i + 0.5) / rows.length) * 100;
+    const y = Math.max(0, plotHeight - (value / maxTotal) * plotHeight);
+    return `${x.toFixed(2)},${y.toFixed(2)}`;
+  });
+  const lineSegments: string[] = [];
+  let currentSegment: string[] = [];
+  for (const pt of linePoints) {
+    if (pt) {
+      currentSegment.push(pt);
+    } else {
+      if (currentSegment.length >= 2) lineSegments.push(currentSegment.join(' '));
+      currentSegment = [];
+    }
+  }
+  if (currentSegment.length >= 2) lineSegments.push(currentSegment.join(' '));
+  const sleepLineColor = sleepTrend?.strokeColor ?? '#94A3B8';
 
   if (rows.length === 0) {
     return (
@@ -219,7 +244,8 @@ function SleepStages({
 
   return (
     <div>
-      <div className={`flex items-end ${rows.length > 60 ? 'gap-[1px]' : 'gap-[3px]'}`} style={{ height: 178 }}>
+      <div className="relative">
+      <div className={`flex items-end ${rows.length > 60 ? 'gap-[1px]' : 'gap-[3px]'}`} style={{ height: plotHeight }}>
         {rows.map((r, i) => {
           const { rem, deep, light, total } = parsed[i];
           const hasStages = total !== null && total > 0;
@@ -294,9 +320,31 @@ function SleepStages({
           );
         })}
       </div>
+      {lineSegments.length > 0 ? (
+        <svg
+          className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+          viewBox={`0 0 100 ${plotHeight}`}
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          {lineSegments.map((points, idx) => (
+            <polyline
+              key={idx}
+              points={points}
+              fill="none"
+              stroke={sleepLineColor}
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+        </svg>
+      ) : null}
+      </div>
       <div className="mt-2 flex items-center justify-between border-t border-line pt-2 text-[11px] text-muted">
         <span className="tnum">{fmtDay(rows[0]?.date)}</span>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {[
             { label: 'REM', color: COLORS.rem },
             { label: 'Deep', color: COLORS.deep },
@@ -307,6 +355,12 @@ function SleepStages({
               {l.label}
             </span>
           ))}
+          {lineSegments.length > 0 ? (
+            <span className="inline-flex items-center gap-1">
+              <span className="h-[2px] w-3 rounded-full" style={{ background: sleepLineColor }} />
+              Sleep trend
+            </span>
+          ) : null}
         </div>
         <span className="tnum">{fmtDay(rows[rows.length - 1]?.date)}</span>
       </div>
@@ -376,6 +430,41 @@ export function SleepWorkoutsPage({
     [trend],
   );
 
+  const sleepTrend = useMemo(
+    () =>
+      computeTrendLine(
+        trend.map((r) => dayToSec(r.date)),
+        trend.map((r) => r.tstMin ?? null),
+        { betterDirection: 'up' },
+      ),
+    [trend],
+  );
+
+  const efficiencyTrend = useMemo(
+    () => computeTrendLine(efficiencyData[0], efficiencyData[1], { betterDirection: 'up' }),
+    [efficiencyData],
+  );
+
+  const efficiencySeries = useMemo<ChartSeries[]>(
+    () => [
+      { label: 'Efficiency', color: COLORS.violet, width: 1.8, fill: `${COLORS.violet}12` },
+      ...(efficiencyTrend
+        ? [{ label: 'Trend', color: efficiencyTrend.strokeColor, width: 2, dash: [6, 4] }]
+        : []),
+    ],
+    [efficiencyTrend],
+  );
+
+  const efficiencyDataWithTrend = useMemo(
+    () =>
+      [
+        efficiencyData[0],
+        efficiencyData[1],
+        ...(efficiencyTrend ? [efficiencyTrend.values] : []),
+      ] as [number[], ...(number | null)[][]],
+    [efficiencyData, efficiencyTrend],
+  );
+
   const byType: SessionTypeSummary[] = sessionsQuery.data?.byType ?? [];
   const sessions = sessionsQuery.data?.sessions ?? [];
   const weeklyVolume = sessionsQuery.data?.weeklyVolume ?? [];
@@ -412,6 +501,31 @@ export function SleepWorkoutsPage({
         weeklyChart.rows.map((r) => r.value),
       ] as [number[], (number | null)[]],
     [weeklyChart],
+  );
+
+  const weeklyTrend = useMemo(
+    () => computeTrendLine(weeklyData[0], weeklyData[1], { betterDirection: 'neutral' }),
+    [weeklyData],
+  );
+
+  const weeklySeries = useMemo<ChartSeries[]>(
+    () => [
+      { label: weeklyChart.label, color: COLORS.orange, width: 1.8, fill: `${COLORS.orange}12` },
+      ...(weeklyTrend
+        ? [{ label: 'Trend', color: weeklyTrend.strokeColor, width: 2, dash: [6, 4] }]
+        : []),
+    ],
+    [weeklyChart.label, weeklyTrend],
+  );
+
+  const weeklyDataWithTrend = useMemo(
+    () =>
+      [
+        weeklyData[0],
+        weeklyData[1],
+        ...(weeklyTrend ? [weeklyTrend.values] : []),
+      ] as [number[], ...(number | null)[][]],
+    [weeklyData, weeklyTrend],
   );
 
   const filtered = useMemo(() => {
@@ -666,16 +780,30 @@ export function SleepWorkoutsPage({
                 window.
               </p>
             </div>
-            <span className="text-[11.5px] text-muted">
-              {granularity === 'week' ? 'Weekly averages' : 'Daily nights'}
-            </span>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <TrendPill
+                trend={sleepTrend}
+                options={{
+                  betterDirection: 'up',
+                  formatRate: (v) => `${fmtSigned(v, 0)}m/mo`,
+                }}
+              />
+              <span className="text-[11.5px] text-muted">
+                {granularity === 'week' ? 'Weekly averages' : 'Daily nights'}
+              </span>
+            </div>
           </div>
           {insights.isLoading && !insights.data ? (
             <Skeleton className="h-[210px] w-full rounded-xl" />
           ) : insights.isError ? (
             <ErrorState error={insights.error} onRetry={() => void insights.refetch()} />
           ) : (
-            <SleepStages trend={trend} onSelectDay={onSelectDay} granularity={granularity} />
+            <SleepStages
+              trend={trend}
+              sleepTrend={sleepTrend}
+              onSelectDay={onSelectDay}
+              granularity={granularity}
+            />
           )}
         </div>
 
@@ -687,14 +815,24 @@ export function SleepWorkoutsPage({
                 {granularityLabel} · {windowLabel} window
               </p>
             </div>
-            <span className="tnum text-[13px] font-medium text-ink">
-              {fmtPct(mean(trend.map((t) => t.efficiency)), 0)}
-            </span>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <TrendPill
+                trend={efficiencyTrend}
+                options={{
+                  betterDirection: 'up',
+                  unit: '%',
+                  formatRate: (v) => `${fmtSigned(v, 1)}%/mo`,
+                }}
+              />
+              <span className="tnum text-[13px] font-medium text-ink">
+                {fmtPct(mean(trend.map((t) => t.efficiency)), 0)}
+              </span>
+            </div>
           </div>
           {trend.length > 0 ? (
             <UPlotChart
-              data={efficiencyData}
-              series={[{ label: 'Efficiency', color: COLORS.violet, width: 1.8, fill: `${COLORS.violet}12` }]}
+              data={efficiencyDataWithTrend}
+              series={efficiencySeries}
               height={178}
               xTick="day"
               showLegend={false}
@@ -703,12 +841,22 @@ export function SleepWorkoutsPage({
               tooltip={(idx) => {
                 const row = trend[idx];
                 if (!row) return null;
+                const trendValue = efficiencyTrend?.values[idx] ?? null;
                 return {
                   title: fmtDayShort(row.date),
                   subtitle: granularity === 'week' ? 'weekly avg' : 'night',
                   rows: [
                     { label: 'Efficiency', value: fmtPct(row.efficiency, 0), color: COLORS.violet },
                     { label: 'Sleep', value: fmtDurationMin(row.tstMin), color: COLORS.light },
+                    ...(trendValue !== null
+                      ? [
+                          {
+                            label: 'Trend',
+                            value: fmtPct(trendValue, 0),
+                            color: efficiencyTrend!.strokeColor,
+                          },
+                        ]
+                      : []),
                   ],
                 };
               }}
@@ -838,14 +986,24 @@ export function SleepWorkoutsPage({
                   : `No weekly strain points in the ${windowLabel} window.`}
               </p>
             </div>
-            <span className="tnum text-[11.5px] text-muted">
-              {weeklyChart.rows.length} week{weeklyChart.rows.length === 1 ? '' : 's'}
-            </span>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <TrendPill
+                trend={weeklyTrend}
+                options={{
+                  betterDirection: 'neutral',
+                  risingLabel: 'Building',
+                  fallingLabel: 'Easing',
+                }}
+              />
+              <span className="tnum text-[11.5px] text-muted">
+                {weeklyChart.rows.length} week{weeklyChart.rows.length === 1 ? '' : 's'}
+              </span>
+            </div>
           </div>
           {weeklyChart.rows.length > 0 ? (
             <UPlotChart
-              data={weeklyData}
-              series={[{ label: weeklyChart.label, color: COLORS.orange, width: 1.8, fill: `${COLORS.orange}12` }]}
+              data={weeklyDataWithTrend}
+              series={weeklySeries}
               height={214}
               xTick="day"
               showLegend={false}
@@ -853,10 +1011,22 @@ export function SleepWorkoutsPage({
               tooltip={(idx) => {
                 const row = weeklyChart.rows[idx];
                 if (!row) return null;
+                const trendValue = weeklyTrend?.values[idx] ?? null;
                 return {
                   title: `Week of ${fmtDayShort(row.week)}`,
                   subtitle: row.meta,
-                  rows: [{ label: weeklyChart.label, value: fmtNumber(row.value, 1), color: COLORS.orange }],
+                  rows: [
+                    { label: weeklyChart.label, value: fmtNumber(row.value, 1), color: COLORS.orange },
+                    ...(trendValue !== null
+                      ? [
+                          {
+                            label: 'Trend',
+                            value: fmtNumber(trendValue, 1),
+                            color: weeklyTrend!.strokeColor,
+                          },
+                        ]
+                      : []),
+                  ],
                 };
               }}
             />

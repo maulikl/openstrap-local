@@ -136,12 +136,26 @@ Returned by `POST /api/v1/uploads`, stored in `GET /api/v1/uploads`, and include
     "durationMs": 5123
   },
   "error": "",
+  "diff": {
+    "previousSnapshotId": "snap_prev",
+    "newDays": 2,
+    "updatedDays": 4,
+    "newDaysMin": "2026-12-08",
+    "newDaysMax": "2026-12-09",
+    "newSessions": 2,
+    "newOneHzRows": 172800,
+    "newRRRows": 86400,
+    "newSeams": ["2026-12-09"],
+    "totalDaysAfter": 294,
+    "totalSessionsAfter": 256
+  },
   "createdAt": "2026-12-09T18:30:00Z"
 }
 ```
 
 - `status` is one of `done`, `duplicate`, `processing`, or `failed`.
 - `duplicate` is `true` when the SHA-256 matched an already-ingested snapshot (unless `force=true`).
+- `diff` (`UploadDiff`) is present on successful ingestions and records what changed versus the pre-ingest state (new/updated days, new sessions/telemetry rows, new provenance seam dates, and post-ingest totals).
 - `error` carries the failure/rejection detail for failed upload or inbox runs; it is empty or omitted on success. API-level validation failures are also returned as the standard `{ "error": ... }` envelope with `400`/`413`.
 
 ### `POST /api/v1/uploads`
@@ -198,25 +212,62 @@ Returns `{ "scanned": 2, "ingested": UploadRun[] }`; `ingested` is `[]` when no 
     "oneHzRows": 135910,
     "rrRows": 78123
   },
-  "workoutSummary30d": { "count": 24, "totalMin": 1120, "totalStrain": 240.5, "totalCalories": 9800 }
+  "workoutSummary30d": { "count": 24, "totalMin": 1120, "totalStrain": 240.5, "totalCalories": 9800 },
+  "latestUploadDiff": null,
+  "longitudinalBrief": {
+    "headline": "Recovery baseline is stable",
+    "whatItMeans": "...",
+    "whatToTry": "...",
+    "autonomicState": "balanced",
+    "autonomicPattern": "balanced",
+    "autonomic": "balanced",
+    "sri": 82.4,
+    "socialJetlagMin": 28,
+    "sjl": 28,
+    "loadRatio": 1.07,
+    "load": 1.07,
+    "monotony": 1.82,
+    "regimeStatus": "calibrated",
+    "regimeCalibration": "calibrated",
+    "calibrating": false,
+    "summary90d": "..."
+  }
 }
 ```
 
 - `latestDay` is `null` when no daily data exists; `recentDays` is the last up to 30 `DaySummary` objects sorted ascending by date (`[]` when empty).
 - `topInsights` contains up to 4 deterministic `InsightCard` objects (`[]` when empty).
 - `baselines28d` and `deltas` map the baseline metric keys (`readiness`, `rmssd`, `rhr`, `strain`, `tst_min`, `efficiency`, `resp_rate`) to numbers or `null`.
+- `longitudinalBrief` carries the plain-English Overview summary fields (including autonomic pattern, sleep regularity, load ratio/monotony, and calibration status); nullable metrics are `null`.
+- `latestUploadDiff` is the newest upload (including its `diff` changelog) or `null` when nothing has been uploaded.
 - `latestBatteryPct` is nullable.
 
 ### `GET /api/v1/trends`
 
-Query: `from=YYYY-MM-DD`, `to=YYYY-MM-DD` (both optional; default to full available range), `metrics=readiness,rmssd,...` (optional comma-separated subset; default canonical metric set).
+Query: `from=YYYY-MM-DD`, `to=YYYY-MM-DD` (both optional; default to full available range), `metrics=readiness,rmssd,...` (optional comma-separated subset; default canonical metric set), `bucket=day|week|month` (default `day`), `compare=prev|yoy` (default `prev`).
 
-Returns `{ from, to, days: DaySummary[], seams: SeamMarker[], summary: Record<string, MetricSummary> }`.
+Returns `{ from, to, bucket, days: DaySummary[], seams: SeamMarker[], summary: Record<string, MetricSummary>, baseline28d, regimeSummaries, slopes, comparison }`.
 
-- `SeamMarker`: `{ date, reason, fromSource, toSource, fromAlgo, toAlgo }`. `reason` is one of `provenance_change`, `source_change`, `algo_change`, or `source_and_algo_change`.
+- `SeamMarker`: `{ date, reason, fromSource, toSource, fromAlgo, toAlgo, fromDeviceFamily, toDeviceFamily }`. `reason` is one of `provenance_change`, `source_change`, `algo_change`, `source_and_algo_change`, or `device_family_change`.
 - `MetricSummary`: `{ count, mean, min, max, p10, p50, p90, latest, baseline28d }`; all statistical fields except `count` are nullable when no non-null observations exist.
+- `regimeSummaries` lists sensor/provenance periods (`RegimeSummary`), `slopes` lists Theil–Sen trend estimates, and `comparison` holds Prior-Period or Year-over-Year deltas (`mode`, `available`, windows, `deltas`, `pctDeltas`, `note`).
 - `DaySummary` carries provenance (`date`, `source`, `deviceFamily`, `algoVersion`, `imported`, `finalized`) and `metrics` (nullable values, never imputed).
-- With no data, returns `{ days: [], seams: [], summary: {} }`.
+- With no data, returns empty collections and a comparison block with `note: "No data yet."`.
+
+### `GET /api/v1/trends/scatter`
+
+Query: `x` and `y` (required trend metrics), optional `lag` (integer `-14..14`, default `0`), `from`, `to`, `regime` (default `all`; matches source, device family, or `source/deviceFamily`).
+
+Returns `{ x, y, lag, points: [{ date, yDate, x, y }], n, nEff, spearmanR, pearsonR, pValue, slope, intercept, plainMeaning, regimeWarning }`.
+
+- `lag` pairs each day's X with Y on the calendar date offset by `lag` days (positive = Y later).
+- Correlations are `null` when fewer than 2 paired non-null days exist; `regimeWarning` is populated when `regime=all` combines multiple provenance regimes.
+
+### `GET /api/v1/cohorts`
+
+Query: `granularity=week|month` (default `month`), `from`, `to` (optional; default full range).
+
+Returns `{ granularity, cohorts: CohortRow[], regimes: RegimeSummary[], periodComparison, adherence }`. `adherence` reports coverage, sleep-adherence percentage, and training-day count; `regimes` include `calibrating` and `calibrationTarget` (nights, default 28).
 
 ### `GET /api/v1/days/{date}`
 
@@ -413,13 +464,14 @@ Returns:
 - **Empty determinism:** with no or sparse data, `cards`, `acwr.series`, `anomalies`, `correlations`, `weekdayPatterns`, `workoutImpacts`, `sleepArchitecture.trend`, and every anomaly's `signals` are guaranteed to be JSON `[]`, never `null`.
 - `acwr.current` is nullable when insufficient strain history exists. Numeric metrics inside cards/analytics are nullable and are never substituted with zero.
 - Anomalies add `recent` and `daysAgo` relative to the latest day in the dataset. Events within 3 days keep active alert/watch copy (`recent: true`); older events are historical context (`severity: "info"`, `recent: false`) and are ranked below active and ongoing pattern cards.
+- Responses also include longitudinal analytics blocks: `autonomic` (Plews/Buchheit lnRMSSD, SWC, CV7, calibration), `loadAnalysis` (uncoupled ACWR/EWMA, Foster monotony/strain, weekly load series, HR-zone/HRR/VO₂max availability), `allostaticLoad` (3-day-persistence robust MAD anomalies + allostatic proxy), and `longitudinal` (`regimes`, `monthlyCohorts`, `periodComparison` incl. optional `yearOverYear`, `slopes` with bootstrap CI/SWC, and `seasonality` calibration). `sleepArchitecture` includes Interval-SRI, social jetlag, bedtime/wake SD, sleep need/source, and net sleep balance.
 - Deterministic insights make **zero network or AI calls**; every number is computed locally from non-null stored observations.
 
 ---
 
-## Optional AI Insights (BYOK — Off by Default)
+## Optional AI Insights & Offline Briefs (BYOK — Off by Default)
 
-When no provider/model/API key (or local Ollama endpoint) is configured, AI endpoints report unconfigured status and analysis/test requests return `400` with the standard error envelope. The deterministic endpoints above remain fully functional offline.
+Deterministic insights, **Offline Briefs** (`mode: "offline"`), and Copyable Dossiers (`GET /api/v1/ai/dossier`) are fully functional with no provider configured and make zero outbound network calls. For BYOK analysis/test requests, when no provider/model/API key (or local Ollama endpoint) is configured, AI endpoints report unconfigured status and requests return `400` with the standard error envelope.
 
 `AIConfig` (secret-free public config) has shape:
 
@@ -473,13 +525,17 @@ Request body:
 {
   "preset": "executive",
   "windowDays": 90,
-  "question": "Optional custom question when preset is custom"
+  "question": "Optional custom question when preset is custom",
+  "mode": "byok",
+  "allowOffline": false
 }
 ```
 
-- `preset`: `executive`, `training_load`, `sleep_recovery`, `anomaly_audit`, or `custom`. `custom` requires a non-empty `question`.
-- `windowDays` defaults to `90` when `<= 0`.
-- Returns `200` with a persisted `AIReport`. Provider errors, unconfigured state, unknown presets, and missing custom questions return `400` with `{ "error": ... }`.
+- `preset`: `executive`, `training_load`, `sleep_recovery`, `anomaly_audit`, `custom`, `quarterly_review`, `sleep_circadian`, `seasonality_drift`, or `experiment_review`. `custom` requires a non-empty `question`.
+- `windowDays` defaults to `90` when `<= 0` and is clamped to `7..3650`.
+- `mode`: `offline` or `byok` (invalid values return `400`). Offline reports are generated locally with zero network calls, saved like other reports, and carry `provider: "offline"` and `model: "deterministic-v2"`.
+- `allowOffline`: when `mode` is omitted and `allowOffline` is `true`, an unconfigured server falls back to offline mode; if a provider is configured it uses `byok`.
+- Returns `200` with a persisted `AIReport`. Provider errors, unconfigured BYOK state, unknown presets, and missing custom questions return `400` with `{ "error": ... }`.
 
 ### `AIReport` shape
 
@@ -504,7 +560,13 @@ Request body:
 - `tokens` is total provider tokens when reported (`0` if absent for a provider); `latencyMs` is round-trip generation time in milliseconds.
 - `error` is empty/omitted on successful reports and populated on failed/partial persisted reports. Missing dossier values remain JSON `null`.
 
-**Dossier disclosure:** the only data sent to the provider is the preset system/user prompt, an optional custom question, and a compact deterministic dossier: `generatedAt`, `windowDays`, `dataQuality`, `acwr`, `anomalies`, `correlations`, `workoutImpacts`, `sleepArchitecture`, `rawTelemetry` summary stats, `provenanceSeams`, and up to 30 recent daily rows (`date`, `source`, `imported`, `readiness`, `rmssd`, `rhr`, `strain`, `tstMin`, `efficiency`, `respRate`). Raw telemetry samples, device identifiers, filenames, SQL results, and session rows are never included.
+**Dossier disclosure:** the only data sent to a provider is the preset system/user prompt, an optional custom question, and a compact deterministic dossier containing: `generatedAt`, `windowDays`, `dataQuality`, `acwr` (latest 28 days of the series in prompt bundles), `anomalies`, `correlations`, `workoutImpacts`, `sleepArchitecture`, `rawTelemetry` summary stats, `provenanceSeams`, full-window `weeklyCohorts` and `monthlyCohorts`, `allSeams`, `regimes` (sensor periods/calibration), `autonomic`, `sleepRegularity`, `loadAnalysis`, `allostaticLoad`, `slopes`, `periodComparison`, `sessionSummaryByMonth`, user-authored `annotations`, and up to 14 recent compact daily rows (`date`, `source`, `deviceFamily`, `algoVersion`, `imported`, `readiness`, `rmssd`, `rhr`, `strain`, `tstMin`, `efficiency`, `respRate`). Raw 1 Hz/RR samples, device identifiers, filenames, SQL results, raw database files, and session-level history are never included. Offline briefs and the `/ai/dossier` prompt bundle never leave the server.
+
+### `GET /api/v1/ai/dossier`
+
+Zero-BYOK copy/paste package for web ChatGPT, Claude, Gemini, etc. Query: optional `preset` (default `executive`, must be valid), `window` (`30`, `90`, `365`, `all`, or positive day count clamped `7..3650`; default `90`), optional `question`.
+
+Returns `{ dossier, promptMarkdown, summaryStats }`, where `promptMarkdown` is a ready-to-paste Markdown prompt embedding the JSON dossier. Makes no outbound calls.
 
 ### `GET /api/v1/ai/reports`
 
@@ -516,23 +578,43 @@ Deletes a saved report. Returns `{ "ok": true }`; unknown ID returns `404` with 
 
 ---
 
+## Annotations & N-of-1 Experiments
+
+- `GET /api/v1/annotations` — Query: optional `from`, `to`, `category`. Returns `{ annotations: Annotation[], count }` (empty list `[]` when none).
+- `POST /api/v1/annotations` — Body `{ date (required, YYYY-MM-DD), endDate?, category? (default "note"), title (required), notes?, tags? }`. Returns the created `Annotation`.
+- `PUT /api/v1/annotations/{id}` — Updates provided fields; unknown ID returns `404`.
+- `DELETE /api/v1/annotations/{id}` — Returns `{ "ok": true }`; unknown ID returns `404`.
+- `GET /api/v1/annotations/{id}/impact` — Runs autocorrelation-aware before/after comparison for the annotation (respecting provenance regimes). Returns `AnnotationImpact` with before/after windows & N, `metrics` (`readiness`, `rmssd`, `ln_rmssd`, `rhr`, `tst_min`, `strain`, `efficiency`, `midsleep_sec`) including means, delta, Hedges' `g`, delta/SWC, and Newey–West 95% CI (`ciLow`/`ciHigh`), plus `regimeCrossed`, `verdict`, and plain-English `summary`. Unknown ID returns `404`.
+
+---
+
 ## Read-Only SQL Workbench & Export
 
 ### SQL Workbench sandbox restrictions
 
 The Workbench is enforced by `backend/internal/sqlguard` and an in-memory, read-only DuckDB engine:
 
-- **Read-only surface:** queries run against an in-memory DuckDB with only materialized views/tables from local storage (`onehz`, `rr`, `one_min` views; `daily_metrics`, `day_results`, `sessions`, `band_battery`, `band_events` tables). There is no writable user database and no attachment to arbitrary files.
+- **Read-only surface:** queries run against an in-memory DuckDB with only materialized views/tables from local storage (`onehz`, `rr`, `one_min` views; `daily_metrics`, `day_results`, `sessions`, `band_battery`, `band_events`, `metric_series`, `domain_rows` tables). `domain_rows` mirrors optional imported snapshot tables (journal, food, medications, labs, ECG, etc.) into DuckDB. There is no writable user database and no attachment to arbitrary files.
 - **Single statement only:** comments are stripped and tokenised; multiple statements are rejected. A single optional trailing semicolon is allowed.
 - **Allowed leading keywords:** `SELECT`, `WITH`, `EXPLAIN`, `DESCRIBE`, `SHOW` for interactive queries. Exports additionally require the query to lead with `SELECT` or `WITH` (single statement) because it is wrapped in `COPY (...) TO ...`.
 - **Blocked keywords (even nested):** `ATTACH`, `DETACH`, `COPY`, `INSTALL`, `LOAD`, `PRAGMA`, `SET`, `RESET`, `INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`, `REPLACE`, `MERGE`, `EXPORT`, `IMPORT`, `CHECKPOINT`, `VACUUM`, `GRANT`, `REVOKE`, `CALL`, `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `PUT`, `GET`. Keywords inside string literals or quoted identifiers are ignored by the tokenizer; comments are stripped so they cannot hide keywords.
 - **Lexer rejections:** dollar quoting (`$...$`), unterminated strings, unterminated quoted identifiers, unterminated block comments, and empty queries are rejected with `400`.
-- **Resource caps:** interactive results are capped at 5,000 rows (`truncated: true` when more rows exist); DuckDB runs with a 1.5 GB memory limit and 4 threads. Exports are written to `DATA_DIR/tmp` and removed after serving.
+- **Resource caps:** interactive results are capped at 5,000 rows (`truncated: true` when more rows exist); DuckDB defaults to a 1.5 GB memory limit and 4 threads, configurable via `DUCKDB_MEMORY_LIMIT` and `DUCKDB_THREADS`. Intermediate state spills automatically to `DATA_DIR/tmp/duckdb` when memory is exceeded. Exports are written to `DATA_DIR/tmp` and removed after serving.
 - The sandbox protects data integrity for trusted local users; combine with `AUTH_TOKEN` before network exposure.
 
 ### `GET /api/v1/sql/schema`
 
-Returns `{ tables: TableInfo[], presets: Preset[] }` where `TableInfo` is `{ name, kind: "view"|"table", rowCount, columns: [{ name, type }] }` and `Preset` is `{ id, title, description, sql }`. Lists exposed views/tables and six curated starter queries.
+Returns `{ tables: TableInfo[], presets: Preset[] }` where `TableInfo` is `{ name, kind: "view"|"table", rowCount, columns: [{ name, type }] }` and `Preset` is `{ id, title, description, sql }`. Lists exposed views/tables and 10 built-in starter queries.
+
+### Saved SQL queries
+
+- `GET /api/v1/sql/saved` — Returns `{ queries: SavedQuery[], saved: SavedQuery[] }` ordered newest first (`[]` when empty).
+- `POST /api/v1/sql/saved` — Body `{ title?, description?, sql (required) }`; returns the saved query (`id`, `title`, `description`, `sql`, `createdAt`, `updatedAt`).
+- `DELETE /api/v1/sql/saved/{id}` — Returns `{ "ok": true }`; unknown ID returns `404`.
+
+### `GET /api/v1/domain`
+
+Query: optional `table` filter and `limit` (default `100`, clamped `1..1000`). Returns `{ counts: Record<string, number>, rows: [{ tableName, rowKey, snapshotId, payload }] }` for optional domain rows mirrored from imported snapshots (journal, food, medications, labs, ECG, etc.). Empty collections are `{}` / `[]`.
 
 ### `POST /api/v1/sql/query`
 
