@@ -321,7 +321,7 @@ function buildPriorities({
     });
   }
 
-  const calibratingRegime = regimes.find((r) => r.calibrating);
+  const calibratingRegime = [...regimes].reverse().find((r) => r.calibrating);
   if (calibratingRegime) {
     const target = calibratingRegime.calibrationTarget > 0 ? calibratingRegime.calibrationTarget : 28;
     const rawName = regimeLabel(calibratingRegime);
@@ -660,7 +660,7 @@ export function OverviewPage({
   const uploadSummary = diff
     ? `${updatedDate ? `Updated ${updatedDate} · ` : ''}+${fmtCount(diff.newDays)} ${diff.newDays === 1 ? 'day' : 'days'}`
     : null;
-  const calibratingRegime = regimes.find((r) => r.calibrating);
+  const calibratingRegime = [...regimes].reverse().find((r) => r.calibrating);
   const calibrationNotice = calibratingRegime
     ? `${/native|gen5/i.test(regimeLabel(calibratingRegime)) ? 'Gen5 band' : regimeLabel(calibratingRegime)} calibrating: ${calibratingRegime.days} of ${
         calibratingRegime.calibrationTarget > 0 ? calibratingRegime.calibrationTarget : 28

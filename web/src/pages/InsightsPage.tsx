@@ -419,13 +419,14 @@ function verdictTone(verdict: string): StatusTone {
 
 function prepareCards(cards: InsightCard[]): InsightCard[] {
   const normalized = cards.map((card) => {
-    if (card.recent === false && (card.severity === 'alert' || card.severity === 'warning')) {
+    if (card.category === 'anomaly' && card.recent === false && (card.severity === 'alert' || card.severity === 'warning')) {
       return { ...card, severity: 'info' };
     }
     return card;
   });
   const rank = (card: InsightCard): number => {
-    const active = card.recent !== false;
+    const expiredAnomaly = card.category === 'anomaly' && card.recent === false;
+    const active = !expiredAnomaly;
     const urgent = card.severity === 'alert' || card.severity === 'warning';
     if (active && urgent) return 0;
     if (active && card.severity === 'positive') return 1;
