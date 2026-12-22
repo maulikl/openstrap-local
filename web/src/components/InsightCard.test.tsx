@@ -15,25 +15,47 @@ const card: InsightCard = {
   metric: 'rmssd',
 };
 
-describe('InsightCardView plain-English presentation', () => {
-  it('prominently renders whatItMeans and whatToTry alongside secondary evidence', () => {
+describe('InsightCardView flat plain-English presentation', () => {
+  it('renders a semantic StatusBadge, human category, plain-English body and collapsible evidence', () => {
     const onOpen = vi.fn();
     render(<InsightCardView card={card} onOpen={onOpen} />);
 
-    expect(screen.getByText('What this means for you')).toBeInTheDocument();
+    expect(screen.getByText('Good')).toBeInTheDocument();
+    expect(screen.queryByText('positive')).not.toBeInTheDocument();
+    expect(screen.getByText('Recovery')).toBeInTheDocument();
+    // Raw database metric keys are not rendered as badges.
+    expect(screen.queryByText('rmssd')).not.toBeInTheDocument();
+
+    expect(screen.getByText(card.title)).toBeInTheDocument();
     expect(screen.getByText(card.whatItMeans!)).toBeInTheDocument();
-    expect(screen.getByText('What to try')).toBeInTheDocument();
+    expect(screen.queryByText('What this means for you')).not.toBeInTheDocument();
+    expect(screen.getByText('Try:')).toBeInTheDocument();
     expect(screen.getByText(card.whatToTry!)).toBeInTheDocument();
 
-    expect(screen.getByText('Evidence')).toBeInTheDocument();
+    const evidenceLabel = screen.getByText('Show evidence');
+    expect(evidenceLabel.closest('summary')).not.toBeNull();
+    expect(evidenceLabel.closest('details')).not.toBeNull();
     expect(screen.getByText(card.evidence!)).toBeInTheDocument();
-    expect(screen.getByText('rmssd')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button'));
+    fireEvent.click(screen.getByRole('button', { name: /Open in Insights/i }));
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
-  it('omits plain-English callouts when fields are missing without inventing copy', () => {
+  it('maps warning, alert and info severities to Watch, Attention and Learning', () => {
+    const { rerender } = render(<InsightCardView card={{ ...card, severity: 'warning' }} />);
+    expect(screen.getByText('Watch')).toBeInTheDocument();
+    expect(screen.queryByText('warning')).not.toBeInTheDocument();
+
+    rerender(<InsightCardView card={{ ...card, severity: 'alert' }} />);
+    expect(screen.getByText('Attention')).toBeInTheDocument();
+    expect(screen.queryByText('alert')).not.toBeInTheDocument();
+
+    rerender(<InsightCardView card={{ ...card, severity: 'info' }} />);
+    expect(screen.getByText('Learning')).toBeInTheDocument();
+    expect(screen.queryByText('info')).not.toBeInTheDocument();
+  });
+
+  it('omits optional callouts when fields are missing without inventing copy', () => {
     render(
       <InsightCardView
         card={{
@@ -46,10 +68,12 @@ describe('InsightCardView plain-English presentation', () => {
       />,
     );
 
+    expect(screen.getByText('Learning')).toBeInTheDocument();
+    expect(screen.getByText('Sensor data')).toBeInTheDocument();
     expect(screen.getByText('Raw telemetry coverage')).toBeInTheDocument();
     expect(screen.getByText('Good signal is 94%.')).toBeInTheDocument();
-    expect(screen.queryByText('What this means for you')).not.toBeInTheDocument();
-    expect(screen.queryByText('What to try')).not.toBeInTheDocument();
-    expect(screen.getByRole('button')).toBeDisabled();
+    expect(screen.queryByText('Try:')).not.toBeInTheDocument();
+    expect(screen.queryByText('Show evidence')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Open in Insights/i })).not.toBeInTheDocument();
   });
 });

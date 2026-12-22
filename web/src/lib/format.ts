@@ -126,6 +126,19 @@ export function fmtSignedMin(min: number | null | undefined, digits = 0): string
   return `${sign}${abs} min`;
 }
 
+/** Signed duration in human hours/minutes, e.g. -3947 -> "−65h 47m", +810 -> "+13h 30m". */
+export function fmtSignedHoursMin(min: number | null | undefined): string {
+  if (min === null || min === undefined || !Number.isFinite(min)) return DASH;
+  const rounded = Math.round(min);
+  if (rounded === 0) return '0m';
+  const abs = Math.abs(rounded);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  const sign = rounded > 0 ? '+' : '−';
+  const body = h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
+  return `${sign}${body}`;
+}
+
 export function fmtDateTime(tsMs: number | null | undefined): string {
   if (tsMs === null || tsMs === undefined || !Number.isFinite(tsMs)) return DASH;
   return new Date(tsMs).toLocaleString('en-US', {

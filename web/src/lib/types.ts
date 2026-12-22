@@ -212,6 +212,7 @@ export interface InsightCard {
   evidence?: string;
   whatItMeans?: string;
   whatToTry?: string;
+  recent?: boolean;
 }
 
 /* --------------------------- Day detail ---------------------------- */
@@ -427,7 +428,12 @@ export interface AnomalyRow {
   summary: string;
   persistedDays: number;
   sustained: boolean;
+  recent?: boolean;
+  daysAgo?: number;
 }
+
+/** Shared anomaly shape used by cards and lists. */
+export type Anomaly = AnomalyRow;
 
 export interface CorrelationRow {
   xMetric: string;

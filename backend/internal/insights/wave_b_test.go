@@ -466,6 +466,309 @@ func TestWaveBLongitudinalSlopesSeasonalityAndAnnotationImpact(t *testing.T) {
 	}
 }
 
+func TestWaveDSleepNeedSanityGuardAndHumanHours(t *testing.T) {
+	if got := fmtHoursMin(474); got != "7h 54m" {
+		t.Fatalf("fmtHoursMin(474) = %q, want 7h 54m", got)
+	}
+	if got := fmtHoursMin(80); got != "1h 20m" {
+		t.Fatalf("fmtHoursMin(80) = %q, want 1h 20m", got)
+	}
+	if got := fmtHoursMin(-1940); got != "-32h 20m" {
+		t.Fatalf("fmtHoursMin(-1940) = %q, want -32h 20m", got)
+	}
+	if got := fmtHoursMin(480); got != "8h" {
+		t.Fatalf("fmtHoursMin(480) = %q, want 8h", got)
+	}
+
+	// Sparse, out-of-range sleep_need_min nights must not set the sleep need.
+	dates := waveDates("2026-01-01", 28)
+	days := make([]model.DayPoint, 0, len(dates))
+	for i, date := range dates {
+		m := map[string]*float64{"tst_min": pf(474)}
+		if i >= 25 {
+			m["sleep_need_min"] = pf(615) // only 3 nights, unrealistic 10h 15m
+		}
+		days = append(days, dayPoint(date, "band", "gen5", 147, m))
+	}
+	res := Compute(Input{Days: days, WindowDays: 0})
+	sa := res.SleepArchitecture
+	if sa.SleepNeedMin == nil || math.Abs(*sa.SleepNeedMin-474) > 0.01 || sa.SleepNeedSource != "personal_28d_median" {
+		t.Fatalf("need = %v source=%q, want 474 personal_28d_median", sa.SleepNeedMin, sa.SleepNeedSource)
+	}
+	if sa.GrossDebt7dMin == nil || math.Abs(*sa.GrossDebt7dMin) > 0.01 || sa.NetBalance28dMin == nil || math.Abs(*sa.NetBalance28dMin) > 0.01 {
+		t.Fatalf("bogus sleep balance from 615 need: debt7d=%v net28d=%v", sa.GrossDebt7dMin, sa.NetBalance28dMin)
+	}
+	if sa.Headline != "Average sleep is 7h 54m per night" {
+		t.Fatalf("headline = %q", sa.Headline)
+	}
+	for _, text := range []string{sa.Headline, sa.WhatItMeans, sa.WhatToTry, sa.Evidence} {
+		if strings.Contains(text, "minutes") || strings.Contains(text, "474") {
+			t.Fatalf("sleep copy leaked raw minutes: %q", text)
+		}
+	}
+	if !strings.Contains(sa.WhatItMeans, "7h 54m") {
+		t.Fatalf("whatItMeans missing human duration: %q", sa.WhatItMeans)
+	}
+	if words := len(strings.Fields(sa.WhatItMeans)); words > 45 {
+		t.Fatalf("whatItMeans too long (%d words): %q", words, sa.WhatItMeans)
+	}
+	if strings.Count(strings.TrimSpace(sa.WhatToTry), ".") != 1 {
+		t.Fatalf("whatToTry should be one sentence: %q", sa.WhatToTry)
+	}
+
+	// A dense series whose median is out of range is still rejected; the debt
+	// card then uses the personal median need and human hours.
+	denseDates := waveDates("2026-01-01", 35)
+	dense := make([]model.DayPoint, 0, len(denseDates))
+	for i, date := range denseDates {
+		tst := 474.0
+		if i >= 28 {
+			tst = 394
+		}
+		m := map[string]*float64{"tst_min": pf(tst)}
+		if i >= 21 {
+			m["sleep_need_min"] = pf(615) // 14 valid nights, but unrealistic median
+		}
+		dense = append(dense, dayPoint(date, "band", "gen5", 147, m))
+	}
+	resDense := Compute(Input{Days: dense, WindowDays: 0})
+	saDense := resDense.SleepArchitecture
+	if saDense.SleepNeedSource != "personal_28d_median" || saDense.SleepNeedMin == nil || math.Abs(*saDense.SleepNeedMin-474) > 0.01 {
+		t.Fatalf("dense out-of-range need = %v source=%q, want 474 personal_28d_median", saDense.SleepNeedMin, saDense.SleepNeedSource)
+	}
+	if saDense.GrossDebt7dMin == nil || math.Abs(*saDense.GrossDebt7dMin-560) > 0.01 {
+		t.Fatalf("7d debt = %v, want 560", saDense.GrossDebt7dMin)
+	}
+	if saDense.NetBalance28dMin == nil || math.Abs(*saDense.NetBalance28dMin+560) > 0.01 {
+		t.Fatalf("28d net balance = %v, want -560 (not bogus multi-day debt)", saDense.NetBalance28dMin)
+	}
+	if !strings.Contains(saDense.WhatItMeans, "9h 20m") || strings.Contains(saDense.WhatItMeans, "minutes") {
+		t.Fatalf("sleep narrative not human hours: %q", saDense.WhatItMeans)
+	}
+	var debtCard *InsightCard
+	for i := range resDense.Cards {
+		if resDense.Cards[i].ID == "sleep-debt" {
+			debtCard = &resDense.Cards[i]
+			break
+		}
+	}
+	if debtCard == nil {
+		t.Fatal("missing sleep-debt card")
+	}
+	if !strings.HasPrefix(debtCard.Title, "9h 20m of sleep debt over 7 days") {
+		t.Fatalf("sleep-debt title = %q", debtCard.Title)
+	}
+	if !strings.Contains(debtCard.Detail, "personal 28-day median sleep of 7h 54m") || strings.Contains(debtCard.Detail, "480") {
+		t.Fatalf("sleep-debt detail does not match resolved need: %q", debtCard.Detail)
+	}
+	if strings.Contains(debtCard.Evidence, "minutes") || strings.Contains(debtCard.WhatItMeans, "minutes") || strings.Contains(debtCard.WhatToTry, "minutes") {
+		t.Fatalf("sleep-debt card leaked raw minutes: %+v", debtCard)
+	}
+
+	// A dense in-range series is trusted, while short histories fall back to 8h.
+	trustDates := waveDates("2026-01-01", 20)
+	trusted := make([]model.DayPoint, 0, len(trustDates))
+	short := make([]model.DayPoint, 0, 10)
+	for i, date := range trustDates {
+		m := map[string]*float64{"tst_min": pf(450)}
+		if i >= 6 {
+			m["sleep_need_min"] = pf(420)
+		}
+		trusted = append(trusted, dayPoint(date, "band", "gen5", 147, m))
+		if i < 10 {
+			short = append(short, dayPoint(date, "band", "gen5", 147, map[string]*float64{"tst_min": pf(450)}))
+		}
+	}
+	resTrusted := Compute(Input{Days: trusted, WindowDays: 0})
+	if resTrusted.SleepArchitecture.SleepNeedSource != "sleep_need_min" || math.Abs(*resTrusted.SleepArchitecture.SleepNeedMin-420) > 0.01 {
+		t.Fatalf("in-range sleep_need_min not used: %+v", resTrusted.SleepArchitecture)
+	}
+	resShort := Compute(Input{Days: short, WindowDays: 0})
+	if resShort.SleepArchitecture.SleepNeedSource != "default_8h" || math.Abs(*resShort.SleepArchitecture.SleepNeedMin-480) > 0.01 {
+		t.Fatalf("short history need = %v source=%q, want 480 default_8h", resShort.SleepArchitecture.SleepNeedMin, resShort.SleepArchitecture.SleepNeedSource)
+	}
+}
+
+func waveAnomalyDays(n int, anomalyIdxs map[int]bool, jetlag bool) []model.DayPoint {
+	dates := waveDates("2026-01-01", n)
+	days := make([]model.DayPoint, 0, n)
+	for i, date := range dates {
+		rhr := 55 + 0.3*math.Sin(float64(i))
+		rmssd := 60 + 0.5*math.Cos(float64(i))
+		resp := 14 + 0.1*math.Sin(float64(i)*0.7)
+		readiness := 75 + 0.5*math.Sin(float64(i)*0.5)
+		if anomalyIdxs[i] {
+			rhr, rmssd, resp, readiness = 68, 35, 18, 50
+		}
+		m := map[string]*float64{
+			"rhr": pf(rhr), "rmssd": pf(rmssd), "resp_rate": pf(resp),
+			"readiness": pf(readiness), "skin_temp_z": pf(0), "tst_min": pf(450), "strain": pf(8),
+		}
+		if jetlag {
+			tm, _ := time.Parse("2006-01-02", date)
+			offset := 25200.0
+			if tm.Weekday() == time.Saturday || tm.Weekday() == time.Sunday {
+				offset = 32400.0
+			}
+			m["sleep_onset_sec"] = pf(82800)
+			m["sleep_offset_sec"] = pf(offset)
+		}
+		days = append(days, dayPoint(date, "band", "gen5", 141, m))
+	}
+	return days
+}
+
+func TestWaveDAnomalyRecencyAndCardCopy(t *testing.T) {
+	// Stale anomaly (>3 days old): past-tense info card, ranked after active patterns.
+	staleDays := waveAnomalyDays(28, map[int]bool{21: true}, true)
+	staleRes := Compute(Input{Days: staleDays, WindowDays: 0})
+	var stale *Anomaly
+	for i := range staleRes.Anomalies {
+		if staleRes.Anomalies[i].Date == staleDays[21].Date {
+			stale = &staleRes.Anomalies[i]
+			break
+		}
+	}
+	if stale == nil {
+		t.Fatalf("stale anomaly missing: %+v", staleRes.Anomalies)
+	}
+	if stale.Recent || stale.DaysAgo != 6 || stale.Severity != "info" {
+		t.Fatalf("stale anomaly = recent:%v daysAgo:%d severity:%q, want false/6/info", stale.Recent, stale.DaysAgo, stale.Severity)
+	}
+	staleIdx, socialIdx := -1, -1
+	var staleCard InsightCard
+	for i := range staleRes.Cards {
+		if staleRes.Cards[i].ID == "anomaly-latest" {
+			staleIdx = i
+			staleCard = staleRes.Cards[i]
+		}
+		if staleRes.Cards[i].ID == "social-jetlag" {
+			socialIdx = i
+		}
+	}
+	if staleIdx < 0 {
+		t.Fatalf("stale anomaly card missing: %+v", staleRes.Cards)
+	}
+	if staleCard.Severity != "info" || staleCard.Recent {
+		t.Fatalf("stale card severity=%q recent=%v, want info/false", staleCard.Severity, staleCard.Recent)
+	}
+	wantTitle := "Past recovery dip on " + staleDays[21].Date + " (6 days ago)"
+	if staleCard.Title != wantTitle {
+		t.Fatalf("stale title = %q, want %q", staleCard.Title, wantTitle)
+	}
+	if !strings.Contains(staleCard.WhatItMeans, "Recovery metrics moved away from baseline on that day") ||
+		!strings.Contains(staleCard.WhatToTry, "Tag what happened around that date") {
+		t.Fatalf("stale copy not past-tense/historical: %+v", staleCard)
+	}
+	if strings.Contains(staleCard.WhatToTry, "Take it easier today") {
+		t.Fatalf("stale card kept urgent present-tense advice: %q", staleCard.WhatToTry)
+	}
+	if socialIdx >= 0 && staleIdx < socialIdx {
+		t.Fatalf("historical anomaly card ranked before active social-jetlag card: stale=%d social=%d", staleIdx, socialIdx)
+	}
+
+	// Recent anomaly (<=3 days old) keeps urgent alert/warning copy and ranks first.
+	recentDays := waveAnomalyDays(28, map[int]bool{27: true}, false)
+	recentRes := Compute(Input{Days: recentDays, WindowDays: 0})
+	var recent *Anomaly
+	for i := range recentRes.Anomalies {
+		if recentRes.Anomalies[i].Date == recentDays[27].Date {
+			recent = &recentRes.Anomalies[i]
+			break
+		}
+	}
+	if recent == nil {
+		t.Fatalf("recent anomaly missing: %+v", recentRes.Anomalies)
+	}
+	if !recent.Recent || recent.DaysAgo != 0 || recent.Severity != "alert" {
+		t.Fatalf("recent anomaly = recent:%v daysAgo:%d severity:%q, want true/0/alert", recent.Recent, recent.DaysAgo, recent.Severity)
+	}
+	recentIdx := -1
+	var recentCard InsightCard
+	for i := range recentRes.Cards {
+		if recentRes.Cards[i].ID == "anomaly-latest" {
+			recentIdx = i
+			recentCard = recentRes.Cards[i]
+			break
+		}
+	}
+	if recentIdx < 0 {
+		t.Fatalf("recent anomaly card missing: %+v", recentRes.Cards)
+	}
+	if recentIdx != 0 || !recentCard.Recent || (recentCard.Severity != "alert" && recentCard.Severity != "warning") {
+		t.Fatalf("recent card not prioritised urgent: idx=%d card=%+v", recentIdx, recentCard)
+	}
+	if !strings.Contains(recentCard.Title, "Recovery signals diverged") ||
+		!strings.Contains(recentCard.WhatToTry, "Take it easier over the next 2–3 days") {
+		t.Fatalf("recent card copy not present-tense/actionable: %+v", recentCard)
+	}
+}
+
+func TestWaveDPlainEnglishAutonomicAndLoadCopy(t *testing.T) {
+	makeAutonomicDays := func(lastRMSSD, lastRHR float64, n int) []model.DayPoint {
+		dates := waveDates("2026-01-01", n)
+		days := make([]model.DayPoint, 0, n)
+		for i, date := range dates {
+			rmssd := 60 + 2*math.Sin(float64(i)*0.5)
+			rhr := 55 + 0.5*math.Cos(float64(i)*0.4)
+			if i >= n-7 {
+				rmssd = lastRMSSD
+				rhr = lastRHR
+			}
+			days = append(days, dayPoint(date, "band", "gen5", 141, map[string]*float64{
+				"rmssd": pf(rmssd), "rhr": pf(rhr),
+			}))
+		}
+		return days
+	}
+	autonomicCases := [][]model.DayPoint{
+		makeAutonomicDays(60, 55, 80),
+		makeAutonomicDays(35, 68, 80),
+		makeAutonomicDays(85, 55, 80),
+		makeAutonomicDays(60, 55, 15),
+	}
+	for _, days := range autonomicCases {
+		a := Compute(Input{Days: days, WindowDays: 0}).Autonomic
+		if words := len(strings.Fields(a.WhatItMeans)); words > 40 {
+			t.Fatalf("autonomic pattern %q whatItMeans too long (%d words): %q", a.Pattern, words, a.WhatItMeans)
+		}
+		if strings.Count(strings.TrimSpace(a.WhatToTry), ".") != 1 {
+			t.Fatalf("autonomic pattern %q whatToTry should be one sentence: %q", a.Pattern, a.WhatToTry)
+		}
+		for _, jargon := range []string{"lnRMSSD", "CV7", "SWC", "EWMA", "Foster"} {
+			if strings.Contains(a.Headline, jargon) || strings.Contains(a.WhatItMeans, jargon) {
+				t.Fatalf("autonomic %q leaks jargon %q: %q / %q", a.Pattern, jargon, a.Headline, a.WhatItMeans)
+			}
+		}
+	}
+
+	dates := waveDates("2026-01-01", 60)
+	loadDays := make([]model.DayPoint, 0, len(dates))
+	last7 := []float64{12.0, 11.8, 12.1, 11.9, 12.2, 12.0, 12.0}
+	for i, date := range dates {
+		strain := 6 + 2*math.Sin(float64(i)*0.8)
+		if i >= 53 {
+			strain = last7[i-53]
+		}
+		loadDays = append(loadDays, dayPoint(date, "band", "gen5", 141, map[string]*float64{
+			"strain": pf(strain), "readiness": pf(70), "rmssd": pf(60), "rhr": pf(55),
+		}))
+	}
+	la := Compute(Input{Days: loadDays, WindowDays: 0}).LoadAnalysis
+	if words := len(strings.Fields(la.WhatItMeans)); words > 40 {
+		t.Fatalf("load whatItMeans too long (%d words): %q", words, la.WhatItMeans)
+	}
+	if strings.Count(strings.TrimSpace(la.WhatToTry), ".") != 1 {
+		t.Fatalf("load whatToTry should be one sentence: %q", la.WhatToTry)
+	}
+	for _, jargon := range []string{"EWMA", "Foster", "monoton", "acute strain", "uncoupled"} {
+		if strings.Contains(strings.ToLower(la.Headline), strings.ToLower(jargon)) ||
+			strings.Contains(strings.ToLower(la.WhatItMeans), strings.ToLower(jargon)) {
+			t.Fatalf("load copy leaks jargon %q: %q / %q", jargon, la.Headline, la.WhatItMeans)
+		}
+	}
+}
+
 func TestWaveBOfflineReportAndPromptBundle(t *testing.T) {
 	ctx := context.Background()
 	svc, st := newAITestService(t)

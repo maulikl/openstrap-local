@@ -1,14 +1,176 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import * as hooks from '../lib/hooks';
 import { METRICS } from '../lib/metrics';
-import type { DaySummary } from '../lib/types';
+import type { DaySummary, MetricSummary } from '../lib/types';
 import {
   buildScatterGeometry,
   buildTrendChart,
+  DEFAULT_TREND_METRIC,
   formatMetricDelta,
   formatTrendDisplay,
   movingAverage,
+  parseTrendsParams,
+  pickDefaultMetric,
   trendTooltipFor,
+  TrendsPage,
 } from './TrendsPage';
+
+vi.mock('../lib/hooks', () => ({
+  useStatus: vi.fn(),
+  useTrends: vi.fn(),
+  useAnnotations: vi.fn(),
+  useCreateAnnotation: vi.fn(),
+  useDeleteAnnotation: vi.fn(),
+  useScatter: vi.fn(),
+}));
+
+const metricSummary = (count: number, mean: number): MetricSummary => ({
+  count,
+  mean,
+  min: mean - 20,
+  max: mean + 20,
+  p10: mean - 15,
+  p50: mean,
+  p90: mean + 15,
+  latest: mean,
+  baseline28d: mean,
+});
+
+const trendsFixture = {
+  from: '2026-09-23',
+  to: '2026-12-21',
+  bucket: 'day',
+  days: [
+    {
+      date: '2026-12-20',
+      source: 'band',
+      metrics: { rmssd: 60, rhr: 52, tst_min: 420, strain: 10 },
+    },
+  ],
+  seams: [],
+  summary: {
+    rmssd: metricSummary(90, 61.2),
+    rhr: metricSummary(90, 52.4),
+    tst_min: metricSummary(90, 440),
+    strain: metricSummary(90, 10.2),
+    readiness: metricSummary(0, null as unknown as number),
+  },
+  baseline28d: {},
+  regimeSummaries: [],
+  slopes: [],
+  comparison: null,
+} as any;
+
+function setupHooks() {
+  vi.mocked(hooks.useStatus).mockReturnValue({
+    data: {
+      hasData: true,
+      dateRanges: { daily: { min: '2026-01-01', max: '2026-12-21' } },
+    },
+    isLoading: false,
+    isError: false,
+    error: null,
+    refetch: vi.fn(),
+  } as any);
+  vi.mocked(hooks.useTrends).mockReturnValue({
+    data: trendsFixture,
+    isLoading: false,
+    isFetching: false,
+    isError: false,
+    error: null,
+    refetch: vi.fn(),
+  } as any);
+  vi.mocked(hooks.useAnnotations).mockReturnValue({
+    data: { annotations: [], count: 0 },
+    isLoading: false,
+    isError: false,
+    error: null,
+    refetch: vi.fn(),
+  } as any);
+  vi.mocked(hooks.useScatter).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isError: false,
+    error: null,
+    refetch: vi.fn(),
+  } as any);
+  vi.mocked(hooks.useCreateAnnotation).mockReturnValue({
+    mutate: vi.fn(),
+    isPending: false,
+    isError: false,
+    error: null,
+  } as any);
+  vi.mocked(hooks.useDeleteAnnotation).mockReturnValue({
+    mutate: vi.fn(),
+    isPending: false,
+    isError: false,
+    error: null,
+  } as any);
+}
+
+describe('TrendsPage deep links and defaults', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupHooks();
+    window.location.hash = '#/trends';
+  });
+
+  it('parses metric, range and bucket deep-link params with aliases and validation', () => {
+    expect(parseTrendsParams(new URLSearchParams('metric=rhr&range=90d&bucket=weekly'))).toEqual({
+      metric: 'rhr',
+      range: '90',
+      bucket: 'week',
+    });
+    expect(parseTrendsParams(new URLSearchParams('metric=rmssd&range=all&bucket=day'))).toEqual({
+      metric: 'rmssd',
+      range: 'all',
+      bucket: 'day',
+    });
+    expect(parseTrendsParams(new URLSearchParams('metric=bogus&range=zzz&bucket=nope'))).toEqual({
+      metric: null,
+      range: null,
+      bucket: null,
+    });
+    expect(DEFAULT_TREND_METRIC).toBe('rmssd');
+  });
+
+  it('falls back from HRV only when it has no readings in the window', () => {
+    expect(pickDefaultMetric({ rmssd: metricSummary(30, 60), rhr: metricSummary(30, 52) })).toBe('rmssd');
+    expect(pickDefaultMetric({ rmssd: metricSummary(0, 0), rhr: metricSummary(12, 52) })).toBe('rhr');
+    expect(
+      pickDefaultMetric({ rmssd: metricSummary(0, 0), rhr: metricSummary(0, 0), tst_min: metricSummary(5, 420) }),
+    ).toBe('tst_min');
+  });
+
+  it('defaults to HRV (rmssd) and renders the plain-English takeaway', () => {
+    render(<TrendsPage onSelectDay={() => {}} />);
+
+    expect(screen.getByRole('button', { name: 'HRV' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Resting HR' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByText(/HRV averaged 61\.2 ms over the last 90 days/)).toBeInTheDocument();
+  });
+
+  it('reads metric, range and bucket from URL deep links on load', () => {
+    window.location.hash = '#/trends?metric=rhr&range=all&bucket=week';
+    render(<TrendsPage onSelectDay={() => {}} />);
+
+    expect(screen.getByRole('button', { name: 'Resting HR' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/Resting HR averaged 52 bpm over your full history/)).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true');
+    const call = vi
+      .mocked(hooks.useTrends)
+      .mock.calls.find((c) => c[0] === '2026-01-01' && c[1] === '2026-12-21');
+    expect(call).toBeTruthy();
+    expect(call?.[3]).toEqual({ bucket: 'week', compare: 'prev' });
+  });
+
+  it('honors a metric deep link passed through props', () => {
+    render(<TrendsPage onSelectDay={() => {}} params={new URLSearchParams('metric=tst_min&range=30d')} />);
+    expect(screen.getByRole('button', { name: 'Sleep' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/Sleep averaged 7\.3 h over the last 30 days/)).toBeInTheDocument();
+  });
+});
 
 describe('TrendsPage movingAverage helper', () => {
   it('averages only present values and requires enough samples', () => {

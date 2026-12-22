@@ -418,12 +418,12 @@ func practicalSteps(res *DeterministicResult, dossier Dossier, preset string, da
 		steps = append(steps, "Schedule 2–3 easier days this week and aim for an extra 30–60 minutes of sleep; re-check your 7-day HRV average against the same baseline before adding load back.")
 	}
 	if res.SleepArchitecture.SocialJetlagMin != nil && *res.SleepArchitecture.SocialJetlagMin >= 60 {
-		steps = append(steps, fmt.Sprintf("Reduce your %.0f-minute free-day body-clock shift by moving free-day wake time 20–30 minutes earlier and getting bright light soon after waking.", *res.SleepArchitecture.SocialJetlagMin))
+		steps = append(steps, fmt.Sprintf("Reduce your %s free-day body-clock shift by moving free-day wake time 20–30 min earlier and getting bright light soon after waking.", fmtHoursMin(*res.SleepArchitecture.SocialJetlagMin)))
 	}
 	if res.SleepArchitecture.GrossDebt7dMin != nil && *res.SleepArchitecture.GrossDebt7dMin >= 120 {
-		steps = append(steps, fmt.Sprintf("Protect an extra 30–45 minutes of sleep on the next 3–4 nights to start paying down your %.0f-minute 7-day sleep debt.", *res.SleepArchitecture.GrossDebt7dMin))
+		steps = append(steps, fmt.Sprintf("Protect an extra 30–45 min of sleep on the next 3–4 nights to start paying down your %s 7-day sleep debt.", fmtHoursMin(*res.SleepArchitecture.GrossDebt7dMin)))
 	} else if res.SleepArchitecture.ConsistencyScore != nil && *res.SleepArchitecture.ConsistencyScore < 75 {
-		steps = append(steps, "Pick a 30-minute target bedtime/wake window and keep it consistent across work and free days.")
+		steps = append(steps, "Pick a 30-min target bedtime/wake window and keep it consistent across work and free days.")
 	}
 	if res.LoadAnalysis.MonotonyFlagged {
 		steps = append(steps, fmt.Sprintf("Break up training monotony (currently %.2f, above your personal 75th percentile) with one genuinely easy day or a different intensity instead of similar days back-to-back.", ptrVal(res.LoadAnalysis.Monotony)))
@@ -439,7 +439,7 @@ func practicalSteps(res *DeterministicResult, dossier Dossier, preset string, da
 	if res.AllostaticLoad.Status == "elevated" {
 		steps = append(steps, "Plan a lighter week and prioritize sleep, hydration and low-stress evenings while the allostatic load proxy is elevated.")
 	}
-	if len(res.Anomalies) > 0 && res.Anomalies[0].Sustained {
+	if len(res.Anomalies) > 0 && res.Anomalies[0].Recent && res.Anomalies[0].Sustained {
 		steps = append(steps, "Treat the recent sustained recovery divergence as a reason to reduce intensity for a few days and watch whether the signals return toward baseline.")
 	}
 	if preset == "experiment_review" && len(dossier.Annotations) > 0 {

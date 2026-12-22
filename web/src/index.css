@@ -6,9 +6,10 @@
   --color-raised: #141925;
   --color-elevated: #1a2130;
   --color-ink: #edf1f7;
-  --color-dim: #98a2b3;
-  --color-muted: #6b7488;
-  --color-faint: #4a5266;
+  --color-body: #d8e0eb;
+  --color-dim: #9ba7b8;
+  --color-muted: #8a94a6;
+  --color-faint: #5c667a;
   --color-line: rgba(255, 255, 255, 0.07);
   --color-line-strong: rgba(255, 255, 255, 0.12);
 
@@ -38,12 +39,29 @@ body,
   height: 100%;
 }
 
+:root {
+  color-scheme: dark;
+}
+
 body {
   background-color: var(--color-canvas);
   color: var(--color-ink);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+button,
+a,
+summary,
+[role="button"],
+[tabindex] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:where(button, a, summary, [role="button"], [tabindex]):focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-canvas), 0 0 0 4px rgba(16, 185, 129, 0.55);
 }
 
 body::before {
@@ -143,12 +161,13 @@ body::before {
 }
 .mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
 }
 .label {
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 500;
-  letter-spacing: 0.11em;
-  text-transform: uppercase;
+  letter-spacing: 0.005em;
   color: var(--color-muted);
 }
 
@@ -181,17 +200,6 @@ body::before {
     opacity: 1;
   }
 }
-@keyframes pulse-ring {
-  0% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
-  }
-  70% {
-    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
-  }
-}
 @keyframes shimmer {
   0% {
     background-position: -400px 0;
@@ -214,9 +222,6 @@ body::before {
 }
 .anim-drawer {
   animation: slide-in-right 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-.live-dot {
-  animation: pulse-ring 2.4s ease-out infinite;
 }
 .spin {
   animation: spin 0.9s linear infinite;
@@ -284,7 +289,7 @@ body::before {
 }
 .chart-tooltip .tt-title {
   font-family: var(--font-sans);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--color-dim);
   letter-spacing: 0.02em;
@@ -500,7 +505,6 @@ body::before {
   .anim-in,
   .anim-fade,
   .anim-drawer,
-  .live-dot,
   .spin,
   .skeleton {
     animation: none !important;

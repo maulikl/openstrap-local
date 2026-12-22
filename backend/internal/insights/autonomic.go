@@ -254,41 +254,37 @@ func autonomicNarrative(a AutonomicSummary) (headline, whatItMeans, whatToTry st
 	switch a.Pattern {
 	case "calibrating":
 		headline = "Recovery baseline is still calibrating"
-		whatItMeans = "There are not yet enough same-sensor HRV readings to compare your recent 7-day average with a stable 60-day baseline. We leave the comparison blank rather than guessing."
+		whatItMeans = "There are not enough current-sensor HRV readings yet to compare your 7-day trend with a stable 60-day baseline. We leave the comparison blank rather than guessing."
 		whatToTry = "Keep wearing your band consistently, especially overnight, for at least 4–6 weeks so a personal HRV baseline can form."
 	case "adapted":
 		headline = "HRV is steady and within your normal range"
-		whatItMeans = fmt.Sprintf("Your 7-day average lnRMSSD is %.2f against a personal baseline of %.2f; the smallest worthwhile change is ±%.2f. That suggests your nervous system is tolerating current training and life stress.", ptrVal(a.LnRMSSD7d), ptrVal(a.Baseline60d), ptrVal(a.SWC))
+		whatItMeans = "Your 7-day HRV trend is steady and inside your usual range. That suggests your body is coping well with current training and everyday stress."
 		if a.RHR7 != nil && a.RHRBaseline60d != nil {
-			whatItMeans += fmt.Sprintf(" Resting heart rate (%.1f bpm) is close to your %.1f bpm baseline.", *a.RHR7, *a.RHRBaseline60d)
+			whatItMeans += " Resting heart rate is close to your baseline too."
 		}
 		whatToTry = "Keep your current routine steady and protect your usual sleep and wind-down time."
 	case "overload_watch":
-		headline = "HRV is outside your usual band — watch recovery load"
-		whatItMeans = fmt.Sprintf("Your 7-day lnRMSSD is %.2f versus a baseline of %.2f (smallest worthwhile change ±%.2f).", ptrVal(a.LnRMSSD7d), ptrVal(a.Baseline60d), ptrVal(a.SWC))
+		headline = "Your 7-day HRV trend is outside your usual range — watch recovery load"
+		whatItMeans = "Your 7-day HRV trend is outside your usual range."
 		if a.CV7 != nil {
-			whatItMeans += fmt.Sprintf(" Day-to-day variability (CV7 %.1f%%) is worth watching.", *a.CV7)
+			whatItMeans += " Day-to-day steadiness also looks lower than usual."
 		}
-		whatItMeans += " This is a pattern to watch, not a diagnosis."
-		whatToTry = "Add one easier day or an extra hour of sleep over the next few days, and see whether the 7-day average settles back inside your normal band."
+		whatItMeans += " Treat this as a cue to protect recovery, not a diagnosis."
+		whatToTry = "Add one easier day or an extra hour of sleep over the next few days and re-check your 7-day HRV trend."
 	case "maladaptation_watch":
-		headline = "HRV is below baseline while resting heart rate is up"
-		whatItMeans = fmt.Sprintf("Your 7-day lnRMSSD is %.2f, below your %.2f baseline minus the smallest worthwhile change (±%.2f), and resting heart rate is elevated.", ptrVal(a.LnRMSSD7d), ptrVal(a.Baseline60d), ptrVal(a.SWC))
-		if a.RHR7 != nil && a.RHRBaseline60d != nil {
-			whatItMeans += fmt.Sprintf(" Resting HR is %.1f bpm versus %.1f bpm baseline.", *a.RHR7, *a.RHRBaseline60d)
-		}
-		whatItMeans += " This combination can reflect accumulated strain or poor recovery; it does not identify an illness by itself."
-		whatToTry = "Consider 2–3 lighter training days, prioritize sleep, and re-check the 7-day trend. Seek medical advice if you also feel unwell or have symptoms."
+		headline = "Your 7-day HRV trend is below usual while resting heart rate is up"
+		whatItMeans = "Your 7-day HRV trend is below your usual range while resting heart rate is elevated. That combination can reflect accumulated strain or poor recovery, not a specific illness."
+		whatToTry = "Consider 2–3 lighter training days, prioritize sleep, and re-check your 7-day HRV trend; seek medical advice if you feel unwell."
 	}
 	if a.DipPct.Available {
 		if a.DipPct.Dipper {
-			whatItMeans += " Native nocturnal dipping is in the normal dipper range."
+			whatItMeans += " Nocturnal dip is in the normal dipper range."
 		} else {
-			whatItMeans += " Native nocturnal dipping is currently in the non-dipper range."
+			whatItMeans += " Nocturnal dip is currently in the non-dipper range."
 		}
 	}
 	if strings.TrimSpace(whatItMeans) == "" {
-		whatItMeans = "Not enough same-sensor recovery data yet to compare with your baseline."
+		whatItMeans = "Not enough current-sensor recovery data yet to compare with your baseline."
 	}
 	return
 }

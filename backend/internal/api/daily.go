@@ -953,11 +953,32 @@ func buildLongitudinalBrief(det *insights.DeterministicResult) longitudinalBrief
 	if len(det.Longitudinal.Regimes) == 0 {
 		b.RegimeStatus = "no_data"
 	} else {
+		newestIdx := -1
+		matureHistorical := false
+		for i, rg := range det.Longitudinal.Regimes {
+			if newestIdx == -1 ||
+				rg.To > det.Longitudinal.Regimes[newestIdx].To ||
+				(rg.To == det.Longitudinal.Regimes[newestIdx].To && rg.From > det.Longitudinal.Regimes[newestIdx].From) {
+				newestIdx = i
+			}
+			if rg.Days >= 60 {
+				matureHistorical = true
+			}
+		}
 		for _, rg := range det.Longitudinal.Regimes {
 			if rg.Calibrating {
 				b.RegimeStatus = "calibrating"
 				b.Calibrating = true
 				break
+			}
+		}
+		// When the newest sensor regime is still calibrating but a mature
+		// historical regime exists, lead with the most meaningful ongoing
+		// longitudinal insight rather than the calibration placeholder, while
+		// keeping the calibration state visible in regimeStatus/regimeCalibration.
+		if newestIdx >= 0 && det.Longitudinal.Regimes[newestIdx].Calibrating && matureHistorical {
+			if h, m, t, ok := leadingLongitudinalInsight(det); ok {
+				b.Headline, b.WhatItMeans, b.WhatToTry = h, m, t
 			}
 		}
 	}
@@ -980,6 +1001,94 @@ func buildLongitudinalBrief(det *insights.DeterministicResult) longitudinalBrief
 		b.Summary90d = "Not enough days yet for a 90-day trend summary."
 	}
 	return b
+}
+
+func leadingLongitudinalInsight(det *insights.DeterministicResult) (headline, whatItMeans, whatToTry string, ok bool) {
+	sa := det.SleepArchitecture
+	if sa.SocialJetlagMin != nil && *sa.SocialJetlagMin >= 60 {
+		headline = "Your sleep schedule shifts noticeably on free days"
+		whatItMeans = "Your free-day sleep schedule drifts later than your work days, which can feel like jet lag at the start of the week. This comes from your longer history while the newest sensor finishes calibrating."
+		whatToTry = sa.WhatToTry
+		if strings.TrimSpace(whatToTry) == "" {
+			whatToTry = "Shift your free-day wake time 20–30 min earlier toward your work-day time and get bright light soon after waking."
+		}
+		return headline, whatItMeans, whatToTry, true
+	}
+	if sl := strongestMeaningfulSlope(det.Longitudinal.Slopes); sl != nil && sl.SlopePerMonth != nil {
+		name := plainMetricNameAPI(sl.Metric)
+		dir := "rising"
+		if *sl.SlopePerMonth < 0 {
+			dir = "falling"
+		}
+		headline = fmt.Sprintf("Your 90-day %s trend is %s", name, dir)
+		whatItMeans = fmt.Sprintf("Across the last 90 days your %s trend has been %s beyond normal day-to-day noise. This comes from your longer history while the newest sensor finishes calibrating.", name, dir)
+		whatToTry = "Keep your routine steady for another two weeks and re-check whether the trend holds."
+		return headline, whatItMeans, whatToTry, true
+	}
+	if metric, delta, found := pickPeriodDelta(det.Longitudinal.PeriodComparison.Last90dVsPrior90d.Deltas); found {
+		name := plainMetricNameAPI(metric)
+		dir := "up"
+		if delta < 0 {
+			dir = "down"
+		}
+		headline = fmt.Sprintf("Your 90-day %s trend is %s", name, dir)
+		whatItMeans = fmt.Sprintf("Your last 90 days are %s for %s compared with the prior 90 days. This comes from your longer history while the newest sensor finishes calibrating.", dir, name)
+		whatToTry = "Keep tracking for another two weeks and note any routine changes so the trend can be confirmed."
+		return headline, whatItMeans, whatToTry, true
+	}
+	if sa.AvgTstMin != nil && sa.Headline != "" && sa.Headline != "Sleep data is still building" {
+		return sa.Headline, sa.WhatItMeans, sa.WhatToTry, true
+	}
+	if la := det.LoadAnalysis; la.Headline != "" && la.Headline != "Training load is still calibrating" && la.Headline != "No training load data yet" {
+		return la.Headline, la.WhatItMeans, la.WhatToTry, true
+	}
+	return "", "", "", false
+}
+
+func strongestMeaningfulSlope(slopes []insights.SlopeResult) *insights.SlopeResult {
+	var best *insights.SlopeResult
+	bestScore := -1.0
+	priority := map[string]int{"rmssd": 0, "tst_min": 1, "readiness": 2, "rhr": 3, "strain": 4}
+	for i := range slopes {
+		sl := &slopes[i]
+		if !sl.Meaningful || sl.SlopePerMonth == nil {
+			continue
+		}
+		score := math.Abs(*sl.SlopePerMonth)
+		if sl.SWCPerMonth != nil && *sl.SWCPerMonth > 0 {
+			score /= *sl.SWCPerMonth
+		}
+		if best == nil || score > bestScore || (score == bestScore && priority[sl.Metric] < priority[best.Metric]) {
+			best = sl
+			bestScore = score
+		}
+	}
+	return best
+}
+
+func pickPeriodDelta(deltas map[string]*float64) (string, float64, bool) {
+	for _, m := range []string{"rmssd", "tst_min", "readiness", "rhr", "strain"} {
+		if d, ok := deltas[m]; ok && d != nil && *d != 0 {
+			return m, *d, true
+		}
+	}
+	return "", 0, false
+}
+
+func plainMetricNameAPI(metric string) string {
+	switch metric {
+	case "rmssd":
+		return "HRV"
+	case "tst_min":
+		return "sleep"
+	case "rhr":
+		return "resting heart rate"
+	case "strain":
+		return "training load"
+	case "readiness":
+		return "readiness"
+	}
+	return strings.ReplaceAll(metric, "_", " ")
 }
 
 type seriesArrays struct {

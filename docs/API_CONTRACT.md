@@ -368,14 +368,14 @@ Returns:
   "windowDays": 90,
   "dataQualityNote": "...",
   "cards": [
-    { "id": "...", "category": "load|recovery|sleep|anomaly|correlation|raw", "severity": "positive|info|warning|alert", "title": "...", "metric": "...", "detail": "...", "evidence": "..." }
+    { "id": "...", "category": "load|recovery|sleep|anomaly|correlation|raw", "severity": "positive|info|warning|alert", "title": "...", "metric": "...", "detail": "...", "evidence": "...", "recent": false }
   ],
   "acwr": {
     "current": { "date": "...", "acute7d": 11.2, "chronic28d": 10.5, "ratio": 1.07, "zone": "optimal|undertraining|building|overreaching" },
     "series": [{ "date": "...", "strain": 10.2, "acute7d": 11.2, "chronic28d": 10.5, "ratio": 1.07 }]
   },
   "anomalies": [
-    { "date": "...", "severity": "watch|alert", "score": 2.8, "source": "band|whoop_export", "signals": [{ "metric": "rhr", "value": 68, "baseline": 58.2, "zScore": 2.4 }], "summary": "..." }
+    { "date": "...", "severity": "info|watch|alert", "score": 2.8, "source": "band|whoop_export", "signals": [{ "metric": "rhr", "value": 68, "baseline": 58.2, "zScore": 2.4 }], "summary": "...", "persistedDays": 2, "sustained": false, "recent": true, "daysAgo": 0 }
   ],
   "correlations": [
     { "xMetric": "strain", "yMetric": "rmssd", "lagDays": 1, "r": -0.34, "n": 85, "strength": "moderate", "direction": "negative", "interpretation": "..." }
@@ -412,6 +412,7 @@ Returns:
 
 - **Empty determinism:** with no or sparse data, `cards`, `acwr.series`, `anomalies`, `correlations`, `weekdayPatterns`, `workoutImpacts`, `sleepArchitecture.trend`, and every anomaly's `signals` are guaranteed to be JSON `[]`, never `null`.
 - `acwr.current` is nullable when insufficient strain history exists. Numeric metrics inside cards/analytics are nullable and are never substituted with zero.
+- Anomalies add `recent` and `daysAgo` relative to the latest day in the dataset. Events within 3 days keep active alert/watch copy (`recent: true`); older events are historical context (`severity: "info"`, `recent: false`) and are ranked below active and ongoing pattern cards.
 - Deterministic insights make **zero network or AI calls**; every number is computed locally from non-null stored observations.
 
 ---

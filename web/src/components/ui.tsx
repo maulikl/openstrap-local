@@ -1,6 +1,138 @@
 import { type ButtonHTMLAttributes, type ReactNode } from 'react';
-import { AlertTriangle, ArrowDownRight, ArrowUpRight, Inbox, RefreshCw } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronRight,
+  CircleDot,
+  Inbox,
+  RefreshCw,
+  type LucideIcon,
+} from 'lucide-react';
 import { fmtSigned } from '../lib/format';
+
+export type StatusTone = 'good' | 'watch' | 'attention' | 'learning';
+
+const STATUS_TONES: Record<
+  StatusTone,
+  { label: string; color: string; bg: string; border: string; icon: LucideIcon }
+> = {
+  good: {
+    label: 'Good',
+    color: '#10B981',
+    bg: 'rgba(16,185,129,0.10)',
+    border: 'rgba(16,185,129,0.28)',
+    icon: CheckCircle2,
+  },
+  watch: {
+    label: 'Watch',
+    color: '#F59E0B',
+    bg: 'rgba(245,158,11,0.10)',
+    border: 'rgba(245,158,11,0.28)',
+    icon: AlertTriangle,
+  },
+  attention: {
+    label: 'Attention',
+    color: '#F43F5E',
+    bg: 'rgba(244,63,94,0.10)',
+    border: 'rgba(244,63,94,0.28)',
+    icon: AlertCircle,
+  },
+  learning: {
+    label: 'Learning',
+    color: '#9BA7B8',
+    bg: 'rgba(155,167,184,0.10)',
+    border: 'rgba(155,167,184,0.24)',
+    icon: CircleDot,
+  },
+};
+
+/** Map a backend/card severity onto the four-state semantic vocabulary. */
+export function statusToneFromSeverity(severity: string | undefined): StatusTone {
+  switch (severity) {
+    case 'positive':
+    case 'good':
+      return 'good';
+    case 'warning':
+    case 'watch':
+      return 'watch';
+    case 'alert':
+    case 'attention':
+      return 'attention';
+    case 'info':
+    case 'learning':
+    default:
+      return 'learning';
+  }
+}
+
+export function StatusBadge({
+  tone,
+  label,
+  className = '',
+  title,
+  size = 'md',
+}: {
+  tone: StatusTone;
+  /** Optional override. Defaults to the canonical Good / Watch / Attention / Learning label. */
+  label?: string;
+  className?: string;
+  title?: string;
+  size?: 'sm' | 'md';
+}) {
+  const meta = STATUS_TONES[tone];
+  const Icon = meta.icon;
+  const text = label ?? meta.label;
+  return (
+    <span
+      title={title}
+      className={`inline-flex shrink-0 items-center gap-1 rounded-full font-medium leading-none ${
+        size === 'sm' ? 'px-1.5 py-[3px] text-[11px]' : 'px-2 py-1 text-[11.5px]'
+      } ${className}`}
+      style={{
+        color: meta.color,
+        background: meta.bg,
+        border: `1px solid ${meta.border}`,
+      }}
+    >
+      <Icon size={size === 'sm' ? 11 : 12} strokeWidth={2.1} aria-hidden="true" />
+      <span>{text}</span>
+    </span>
+  );
+}
+
+export function MathDisclosure({
+  label = 'Show math & methodology',
+  children,
+  variant = 'surface',
+  defaultOpen = false,
+  className = '',
+}: {
+  label?: string;
+  children: ReactNode;
+  variant?: 'surface' | 'plain';
+  defaultOpen?: boolean;
+  className?: string;
+}) {
+  return (
+    <details
+      {...(defaultOpen ? { open: true } : {})}
+      className={`group ${
+        variant === 'plain'
+          ? 'border-t border-line pt-2.5'
+          : 'rounded-xl border border-line bg-[#0A0D13]/55 px-3.5 py-2.5'
+      } ${className}`}
+    >
+      <summary className="ring-focus flex cursor-pointer list-none items-center gap-1.5 rounded-md text-[12px] font-medium text-muted transition-colors hover:text-ink [&::-webkit-details-marker]:hidden">
+        <ChevronRight size={13} className="shrink-0 transition-transform group-open:rotate-90" aria-hidden="true" />
+        <span>{label}</span>
+      </summary>
+      <div className="mt-2.5 cursor-default text-[12px] leading-relaxed text-body">{children}</div>
+    </details>
+  );
+}
 
 export function Spinner({ size = 15, className = '' }: { size?: number; className?: string }) {
   return (
@@ -39,7 +171,7 @@ export function ErrorState({
       </span>
       <div>
         <p className="text-[14px] font-medium text-ink">{title}</p>
-        <p className="mt-1 max-w-[420px] text-[12px] leading-relaxed text-muted">{message}</p>
+        <p className="mt-1 max-w-[420px] text-[13px] leading-relaxed text-dim">{message}</p>
       </div>
       {onRetry ? (
         <button
@@ -71,8 +203,8 @@ export function EmptyState({
         {icon ?? <Inbox size={18} />}
       </span>
       <div>
-        <p className="text-[13.5px] font-medium text-ink">{title}</p>
-        {description ? <p className="mt-1 max-w-[440px] text-[12px] leading-relaxed text-muted">{description}</p> : null}
+        <p className="text-[14px] font-medium text-ink">{title}</p>
+        {description ? <p className="mt-1 max-w-[440px] text-[13px] leading-relaxed text-dim">{description}</p> : null}
       </div>
       {action}
     </div>
@@ -97,7 +229,7 @@ export function Pill({
   return (
     <span
       title={title}
-      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-[3px] text-[10.5px] font-medium leading-none ${className}`}
+      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-[3px] text-[11px] font-medium leading-none ${className}`}
       style={{
         color,
         background: bg ?? `${color}14`,
@@ -190,28 +322,30 @@ export function Segmented<T extends string>({
   );
 }
 
-export function SectionHeading({
-  eyebrow,
+export function SectionHeader({
   title,
   subtitle,
   action,
 }: {
+  /** Accepted for backwards compatibility; intentionally not rendered as an eyebrow. */
   eyebrow?: string;
   title: string;
   subtitle?: string;
   action?: ReactNode;
 }) {
   return (
-    <div className="mb-3.5 flex flex-wrap items-end justify-between gap-3">
+    <div className="mb-3.5 mt-1 flex flex-wrap items-end justify-between gap-3">
       <div>
-        {eyebrow ? <p className="label mb-1">{eyebrow}</p> : null}
-        <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-ink">{title}</h2>
-        {subtitle ? <p className="mt-0.5 text-[12px] text-muted">{subtitle}</p> : null}
+        <h2 className="text-[15px] font-semibold tracking-[-0.005em] text-ink">{title}</h2>
+        {subtitle ? <p className="mt-1 text-[13px] leading-relaxed text-dim">{subtitle}</p> : null}
       </div>
       {action}
     </div>
   );
 }
+
+/** Backwards-compatible alias for SectionHeader. */
+export const SectionHeading = SectionHeader;
 
 type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
 
@@ -231,7 +365,7 @@ export function Button({
 }) {
   const base =
     'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-lg font-medium transition-all disabled:cursor-not-allowed disabled:opacity-45 ring-focus';
-  const sizes = size === 'sm' ? 'px-2.5 py-1.5 text-[11.5px]' : 'px-3.5 py-2 text-[12.5px]';
+  const sizes = size === 'sm' ? 'px-2.5 py-1.5 text-[12px]' : 'px-3.5 py-2 text-[13px]';
   const variants: Record<ButtonVariant, string> = {
     primary:
       'bg-emerald text-[#04120c] hover:bg-[#0ea472] shadow-[0_1px_0_rgba(255,255,255,0.18)_inset,0_6px_16px_-6px_rgba(16,185,129,0.6)]',

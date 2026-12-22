@@ -5,8 +5,8 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { ROUTES, type Route } from '../lib/routes';
-import { useStatus } from '../lib/hooks';
+import { ROUTES, ROUTE_GROUPS, type Route } from '../lib/routes';
+import { useHealth, useStatus } from '../lib/hooks';
 import { fmtCount } from '../lib/format';
 
 function LogoMark({ size = 30 }: { size?: number }) {
@@ -44,10 +44,12 @@ export function Sidebar({
   onCloseMobile: () => void;
 }) {
   const statusQuery = useStatus();
+  const healthQuery = useHealth();
   const status = statusQuery.data;
-  const offline = statusQuery.isError;
+  const health = healthQuery.data;
+  const offline = statusQuery.isError || healthQuery.isError;
   const online = Boolean(status) && !offline;
-  const groups: Array<'Command' | 'Analysis' | 'Data'> = ['Command', 'Analysis', 'Data'];
+  const version = health?.version ? `v${health.version}` : status ? `schema v${status.schemaVersion}` : '—';
 
   return (
     <>
@@ -68,17 +70,17 @@ export function Sidebar({
           <LogoMark />
           <div className={`min-w-0 flex-1 ${collapsed ? 'lg:hidden' : ''}`}>
             <div className="flex items-center gap-1.5">
-              <span className="text-[12.5px] font-semibold tracking-[0.14em] text-ink">OPENSTRAP</span>
-              <span className="rounded border border-emerald/25 bg-emerald/10 px-1 py-px font-mono text-[8px] font-semibold tracking-[0.1em] text-emerald">
-                LOCAL
+              <span className="text-[13px] font-semibold tracking-[0.08em] text-ink">OpenStrap</span>
+              <span className="rounded border border-emerald/25 bg-emerald/10 px-1 py-px text-[11px] font-medium leading-none text-emerald">
+                Local
               </span>
             </div>
-            <p className="mt-0.5 text-[10px] tracking-[0.02em] text-faint">Biometric command center</p>
+            <p className="mt-1 text-[11.5px] text-muted">Personal biometric archive</p>
           </div>
           <button
             type="button"
             onClick={onCloseMobile}
-            className="grid h-7 w-7 place-items-center rounded-md text-muted hover:bg-white/5 lg:hidden"
+            className="ring-focus grid h-7 w-7 place-items-center rounded-md text-muted hover:bg-white/5 hover:text-ink lg:hidden"
             aria-label="Close navigation"
           >
             <X size={15} />
@@ -87,12 +89,12 @@ export function Sidebar({
 
         {/* Nav */}
         <nav className={`flex-1 overflow-y-auto px-2.5 py-4 ${collapsed ? 'lg:px-2' : ''}`}>
-          {groups.map((group) => {
+          {ROUTE_GROUPS.map((group) => {
             const items = ROUTES.filter((r) => r.group === group);
             return (
-              <div key={group} className="mb-4 last:mb-0">
+              <div key={group} className="mb-5 last:mb-0">
                 <p
-                  className={`mb-1.5 px-2 text-[9px] font-semibold uppercase tracking-[0.16em] text-faint ${
+                  className={`mb-1.5 px-2.5 text-[11.5px] font-medium text-faint ${
                     collapsed ? 'lg:hidden' : ''
                   }`}
                 >
@@ -107,38 +109,26 @@ export function Sidebar({
                         <button
                           type="button"
                           title={collapsed ? item.label : undefined}
+                          aria-current={active ? 'page' : undefined}
                           onClick={() => {
                             onNavigate(item.id);
                             onCloseMobile();
                           }}
-                          className={`group relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-left transition-colors ${
+                          className={`ring-focus group relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
                             active
-                              ? 'bg-white/[0.05] text-ink'
-                              : 'text-muted hover:bg-white/[0.025] hover:text-dim'
+                              ? 'bg-white/[0.055] text-ink'
+                              : 'text-dim hover:bg-white/[0.03] hover:text-ink'
                           } ${collapsed ? 'lg:justify-center lg:px-0' : ''}`}
                         >
-                          {active ? (
-                            <span className="absolute left-0 top-1/2 h-4 w-[2px] -translate-y-1/2 rounded-full bg-emerald" />
-                          ) : null}
                           <Icon
                             size={15}
                             strokeWidth={active ? 2.1 : 1.8}
                             className="shrink-0"
                             style={{ color: active ? '#10B981' : undefined }}
                           />
-                          <span className={`flex-1 truncate text-[12.5px] font-medium ${collapsed ? 'lg:hidden' : ''}`}>
+                          <span className={`flex-1 truncate text-[13px] font-medium ${collapsed ? 'lg:hidden' : ''}`}>
                             {item.label}
                           </span>
-                          {item.id === 'insights' ? (
-                            <span
-                              title="Optional AI analyst — bring your own key"
-                              className={`rounded border border-line bg-raised px-1 py-px font-mono text-[8px] tracking-wide text-faint ${
-                                collapsed ? 'lg:hidden' : ''
-                              }`}
-                            >
-                              BYOK
-                            </span>
-                          ) : null}
                         </button>
                       </li>
                     );
@@ -152,46 +142,44 @@ export function Sidebar({
         {/* Footer */}
         <div className="border-t border-line p-2.5">
           <div
-            className={`mb-2 rounded-lg border border-line bg-[#0C1017] px-2.5 py-2 ${
+            className={`mb-2 rounded-lg bg-[#0B0F16]/70 px-2.5 py-2 ${
               collapsed ? 'lg:hidden' : ''
             }`}
           >
             <div className="flex items-center gap-1.5">
-              <ShieldCheck size={11} className={offline ? 'text-rose' : 'text-emerald'} />
-              <span className="text-[10px] font-medium text-dim">Local-only engine</span>
-              <span className="ml-auto inline-flex items-center gap-1">
-                {offline ? (
-                  <span className="text-[8.5px] font-semibold uppercase tracking-[0.08em] text-rose">Offline</span>
-                ) : null}
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    offline ? 'bg-rose' : online ? 'bg-emerald live-dot' : 'bg-faint'
-                  }`}
-                />
+              <ShieldCheck size={12} className={offline ? 'text-rose' : 'text-emerald'} />
+              <span className="text-[11.5px] font-medium text-dim">
+                {offline ? 'Backend offline' : online ? 'Local only' : 'Connecting…'}
               </span>
+              <span
+                className={`ml-auto h-1.5 w-1.5 rounded-full ${
+                  offline ? 'bg-rose' : online ? 'bg-emerald' : 'bg-faint'
+                }`}
+                aria-hidden="true"
+              />
             </div>
-            <div className="mt-1.5 flex items-center justify-between font-mono text-[9.5px] text-faint">
-              <span className={`inline-flex items-center gap-1 ${offline ? 'text-rose' : ''}`}>
-                <Database size={9} />
+            <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-muted">
+              <span className="tnum inline-flex items-center gap-1">
+                <Database size={11} />
                 {offline
-                  ? 'backend unreachable'
+                  ? 'unreachable'
                   : status
                     ? `${fmtCount(status.counts.days)} days`
                     : statusQuery.isLoading
                       ? 'connecting…'
-                      : 'offline'}
+                      : '—'}
               </span>
-              <span>{offline ? '—' : status ? `schema v${status.schemaVersion}` : '—'}</span>
+              <span className="tnum">{offline ? '—' : version}</span>
             </div>
           </div>
           <button
             type="button"
             onClick={onToggleCollapse}
-            className="hidden w-full items-center gap-2 rounded-lg px-2 py-1.5 text-[11px] text-muted transition-colors hover:bg-white/5 hover:text-dim lg:flex"
+            className="ring-focus hidden w-full items-center gap-2 rounded-lg px-2 py-1.5 text-[11.5px] text-muted transition-colors hover:bg-white/5 hover:text-dim lg:flex"
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             {collapsed ? <ChevronsRight size={14} /> : <ChevronsLeft size={14} />}
-            <span className={collapsed ? 'hidden' : ''}>Collapse</span>
+            <span className={collapsed ? 'hidden' : ''}>Collapse sidebar</span>
           </button>
         </div>
       </aside>

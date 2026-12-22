@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"openstrap-local/internal/model"
 )
@@ -51,6 +52,7 @@ type SleepArchitecture struct {
 	Headline               string            `json:"headline"`
 	WhatItMeans            string            `json:"whatItMeans"`
 	WhatToTry              string            `json:"whatToTry"`
+	Evidence               string            `json:"evidence,omitempty"`
 }
 
 func computeSleep(days, view []model.DayPoint) SleepArchitecture {
@@ -87,39 +89,11 @@ func computeSleep(days, view []model.DayPoint) SleepArchitecture {
 	}
 	latest := view[len(view)-1].Date
 
-	// Personal sleep need: prefer an explicit sleep_need_min series, then a
-	// personal median above the 8-hour default, otherwise 480 minutes.
-	need := 480.0
-	needSource := "default_480"
-	var needVals []float64
-	for _, date := range calendarDates(dateAdd(latest, -13), latest) {
-		if d, ok := cal[date]; ok {
-			if v := metricValue(d, "sleep_need_min"); v != nil && *v > 0 {
-				needVals = append(needVals, *v)
-			}
-		}
-	}
-	if len(needVals) > 0 {
-		if m, ok := median(needVals); ok && m > 0 {
-			need = m
-			needSource = "sleep_need_min"
-		}
-	} else {
-		var hist []float64
-		for _, date := range calendarDates(dateAdd(latest, -35), dateAdd(latest, -8)) {
-			if d, ok := cal[date]; ok {
-				if v := metricValue(d, "tst_min"); v != nil {
-					hist = append(hist, *v)
-				}
-			}
-		}
-		if len(hist) >= 7 {
-			if m, ok := median(hist); ok && m > need {
-				need = m
-				needSource = "personal_median"
-			}
-		}
-	}
+	// Personal sleep need: only trust an explicit sleep_need_min series when
+	// there are at least two weeks of valid nights and its median is within a
+	// realistic human range. Otherwise use the person's own 28-day median sleep
+	// duration (clamped to a sane range), then an 8-hour default.
+	need, needSource := resolveSleepNeed(view, cal, latest)
 	out.SleepNeedMin = ptr(need)
 	out.SleepNeedSource = needSource
 
@@ -274,7 +248,45 @@ func computeSleep(days, view []model.DayPoint) SleepArchitecture {
 		}
 	}
 	out.Headline, out.WhatItMeans, out.WhatToTry = sleepNarrative(out)
+	out.Evidence = sleepEvidence(out)
 	return out
+}
+
+const (
+	sleepNeedMinNights       = 14
+	sleepNeedRealisticLowMin = 360.0 // 6h
+	sleepNeedRealisticHiMin  = 570.0 // 9.5h
+	personalNeedClampLowMin  = 390.0 // 6.5h
+	personalNeedClampHiMin   = 540.0 // 9h
+	defaultSleepNeedMin      = 480.0 // 8h
+)
+
+func resolveSleepNeed(view []model.DayPoint, cal map[string]model.DayPoint, latest string) (float64, string) {
+	var needVals []float64
+	for _, d := range view {
+		if v := metricValue(d, "sleep_need_min"); v != nil && *v > 0 {
+			needVals = append(needVals, *v)
+		}
+	}
+	if len(needVals) >= sleepNeedMinNights {
+		if m, ok := median(needVals); ok && m >= sleepNeedRealisticLowMin && m <= sleepNeedRealisticHiMin {
+			return m, "sleep_need_min"
+		}
+	}
+	var hist []float64
+	for _, date := range calendarDates(dateAdd(latest, -27), latest) {
+		if d, ok := cal[date]; ok {
+			if v := metricValue(d, "tst_min"); v != nil && *v > 0 {
+				hist = append(hist, *v)
+			}
+		}
+	}
+	if len(hist) >= 14 {
+		if m, ok := median(hist); ok && m > 0 {
+			return clamp(m, personalNeedClampLowMin, personalNeedClampHiMin), "personal_28d_median"
+		}
+	}
+	return defaultSleepNeedMin, "default_8h"
 }
 
 func netSleepBalance(cal map[string]model.DayPoint, latest string, windowDays int, need float64) *float64 {
@@ -440,6 +452,27 @@ func weeklySleepTrend(days []model.DayPoint) []SleepTrendPoint {
 	return out
 }
 
+// fmtHoursMin renders a duration in minutes as human hours/minutes, e.g.
+// 474 -> "7h 54m" and 80 -> "1h 20m". Negative durations keep a leading "-".
+func fmtHoursMin(min float64) string {
+	sign := ""
+	if min < 0 {
+		sign = "-"
+		min = -min
+	}
+	total := int(math.Round(min))
+	h := total / 60
+	m := total % 60
+	switch {
+	case h == 0:
+		return fmt.Sprintf("%s%dm", sign, m)
+	case m == 0:
+		return fmt.Sprintf("%s%dh", sign, h)
+	default:
+		return fmt.Sprintf("%s%dh %dm", sign, h, m)
+	}
+}
+
 func sleepNarrative(s SleepArchitecture) (headline, whatItMeans, whatToTry string) {
 	switch {
 	case s.ConsistencyScore != nil && *s.ConsistencyScore < 60:
@@ -449,49 +482,72 @@ func sleepNarrative(s SleepArchitecture) (headline, whatItMeans, whatToTry strin
 	case s.GrossDebt7dMin != nil && *s.GrossDebt7dMin >= 120:
 		headline = "You are carrying a meaningful sleep debt this week"
 	case s.AvgTstMin != nil:
-		headline = fmt.Sprintf("Average sleep is %.0f minutes per night", *s.AvgTstMin)
+		headline = fmt.Sprintf("Average sleep is %s per night", fmtHoursMin(*s.AvgTstMin))
 	default:
 		headline = "Sleep data is still building"
 	}
-	var parts []string
 	if s.AvgTstMin != nil {
-		parts = append(parts, fmt.Sprintf("You averaged %.0f minutes asleep (need %.0f minutes).", *s.AvgTstMin, ptrVal(s.SleepNeedMin)))
-	}
-	if s.GrossDebt7dMin != nil {
-		parts = append(parts, fmt.Sprintf("The last 7 days add up to %.0f minutes of shortfall.", *s.GrossDebt7dMin))
-	}
-	if s.NetBalance14dMin != nil {
-		parts = append(parts, fmt.Sprintf("Over 14 days your net sleep balance is %+.0f minutes.", *s.NetBalance14dMin))
-	}
-	if s.ConsistencyScore != nil {
-		parts = append(parts, fmt.Sprintf("Duration consistency is %.0f/100 across %d of the last 28 days.", *s.ConsistencyScore, s.ConsistencyDays))
-	}
-	if s.IntervalSRI != nil {
-		parts = append(parts, fmt.Sprintf("Sleep-window regularity (interval SRI) is %.0f/100 from %d consecutive night pairs.", *s.IntervalSRI, s.SRIPairs))
-	}
-	if s.SocialJetlagMin != nil {
-		parts = append(parts, fmt.Sprintf("Your free-day midsleep is %.0f minutes later than work days (social jetlag).", *s.SocialJetlagMin))
-	}
-	if s.OnsetSdMin != nil && s.OffsetSdMin != nil {
-		parts = append(parts, fmt.Sprintf("Bedtime varies by about %.0f minutes and wake time by %.0f minutes (circular SD).", *s.OnsetSdMin, *s.OffsetSdMin))
-	}
-	if s.DeepPct28d != nil && s.RemPct28d != nil {
-		parts = append(parts, fmt.Sprintf("28-day medians: deep %.0f%%, REM %.0f%% (stage estimates are lower-confidence).", *s.DeepPct28d, *s.RemPct28d))
-	}
-	whatItMeans = joinSentences(parts)
-	if whatItMeans == "" {
+		need := defaultSleepNeedMin
+		if s.SleepNeedMin != nil {
+			need = *s.SleepNeedMin
+		}
+		whatItMeans = fmt.Sprintf("You average %s asleep against a personal need of %s.", fmtHoursMin(*s.AvgTstMin), fmtHoursMin(need))
+		switch {
+		case s.GrossDebt7dMin != nil && *s.GrossDebt7dMin >= 120:
+			whatItMeans += fmt.Sprintf(" The last 7 days add up to %s of shortfall.", fmtHoursMin(*s.GrossDebt7dMin))
+		case s.ConsistencyScore != nil && *s.ConsistencyScore < 75:
+			whatItMeans += fmt.Sprintf(" Night-to-night consistency is %.0f/100.", *s.ConsistencyScore)
+		case s.SocialJetlagMin != nil && *s.SocialJetlagMin >= 60:
+			whatItMeans += fmt.Sprintf(" Free-day sleep midpoint drifts %s later than work days.", fmtHoursMin(*s.SocialJetlagMin))
+		}
+	} else {
 		whatItMeans = "Not enough nights yet to describe your sleep pattern."
 	}
 	if s.SocialJetlagMin != nil && *s.SocialJetlagMin >= 60 {
-		whatToTry = "Try moving your free-day wake time closer to your work-day time by 20–30 minutes, and get bright light soon after waking."
+		whatToTry = "Shift your free-day wake time 20–30 min earlier toward your work-day time and get bright light soon after waking."
 	} else if s.GrossDebt7dMin != nil && *s.GrossDebt7dMin >= 120 {
-		whatToTry = "Protect an extra 30–45 minutes of sleep on the next 3–4 nights rather than trying to catch up all at once."
+		whatToTry = "Protect an extra 30–45 min of sleep over the next 3–4 nights rather than trying to catch up all at once."
 	} else if s.ConsistencyScore != nil && *s.ConsistencyScore < 75 {
-		whatToTry = "Pick a 30-minute target window for bedtime and wake time and keep it steady across the week."
+		whatToTry = "Pick a 30-min window for bedtime and wake time and keep it steady across the week."
 	} else {
 		whatToTry = "Keep your current sleep schedule steady and re-check after another two weeks."
 	}
 	return
+}
+
+func sleepEvidence(s SleepArchitecture) string {
+	var parts []string
+	if s.AvgTstMin != nil {
+		parts = append(parts, fmt.Sprintf("avg sleep %s", fmtHoursMin(*s.AvgTstMin)))
+	}
+	if s.SleepNeedMin != nil {
+		parts = append(parts, fmt.Sprintf("need %s (%s)", fmtHoursMin(*s.SleepNeedMin), s.SleepNeedSource))
+	}
+	if s.GrossDebt7dMin != nil {
+		parts = append(parts, fmt.Sprintf("7d shortfall %s", fmtHoursMin(*s.GrossDebt7dMin)))
+	}
+	if s.NetBalance14dMin != nil {
+		parts = append(parts, fmt.Sprintf("14d net balance %s", fmtHoursMin(*s.NetBalance14dMin)))
+	}
+	if s.NetBalance28dMin != nil {
+		parts = append(parts, fmt.Sprintf("28d net balance %s", fmtHoursMin(*s.NetBalance28dMin)))
+	}
+	if s.ConsistencyScore != nil {
+		parts = append(parts, fmt.Sprintf("consistency %.0f/100 across %d/28 nights", *s.ConsistencyScore, s.ConsistencyDays))
+	}
+	if s.IntervalSRI != nil {
+		parts = append(parts, fmt.Sprintf("sleep-window regularity %.0f/100 from %d pairs", *s.IntervalSRI, s.SRIPairs))
+	}
+	if s.SocialJetlagMin != nil {
+		parts = append(parts, fmt.Sprintf("social jetlag %s (free %d, work %d)", fmtHoursMin(*s.SocialJetlagMin), s.SocialJetlagFreeNights, s.SocialJetlagWorkNights))
+	}
+	if s.OnsetSdMin != nil && s.OffsetSdMin != nil {
+		parts = append(parts, fmt.Sprintf("onset SD %s, wake SD %s", fmtHoursMin(*s.OnsetSdMin), fmtHoursMin(*s.OffsetSdMin)))
+	}
+	if s.DeepPct28d != nil && s.RemPct28d != nil {
+		parts = append(parts, fmt.Sprintf("28d stage medians deep %.0f%%, REM %.0f%%", *s.DeepPct28d, *s.RemPct28d))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func joinSentences(parts []string) string {

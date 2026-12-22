@@ -1,17 +1,24 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDownRight,
-  ArrowUpDown,
   ArrowUpRight,
   CalendarDays,
+  ChevronDown,
   ChevronRight,
   Plus,
-  SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import UPlotChart, { type ChartSeries, type TooltipContent } from '../components/UPlotChart';
 import { SourceBadge } from '../components/SourceBadge';
-import { Button, EmptyState, ErrorState, Pill, Segmented, Skeleton } from '../components/ui';
+import {
+  Button,
+  EmptyState,
+  ErrorState,
+  MathDisclosure,
+  Segmented,
+  Skeleton,
+  StatusBadge,
+} from '../components/ui';
 import {
   useAnnotations,
   useCreateAnnotation,
@@ -59,7 +66,6 @@ type CompareKey = 'off' | 'prev' | 'yoy';
 const RANGE_OPTIONS: { value: RangeKey; label: string }[] = [
   { value: '30', label: '30D' },
   { value: '90', label: '90D' },
-  { value: '180', label: '180D' },
   { value: '365', label: '1Y' },
   { value: 'all', label: 'All' },
   { value: 'custom', label: 'Custom' },
@@ -73,9 +79,78 @@ const BUCKET_OPTIONS: { value: BucketKey; label: string }[] = [
 
 const COMPARE_OPTIONS: { value: CompareKey; label: string }[] = [
   { value: 'off', label: 'Off' },
-  { value: 'prev', label: 'vs Prior Period' },
-  { value: 'yoy', label: 'Year-over-Year' },
+  { value: 'prev', label: 'vs Prior' },
+  { value: 'yoy', label: 'YoY' },
 ];
+
+const MA_OPTIONS: { value: MaKey; label: string }[] = [
+  { value: 'none', label: 'Off' },
+  { value: '7', label: '7d' },
+  { value: '28', label: '28d' },
+];
+
+const CORE_METRICS: { key: MetricKey; label: string }[] = [
+  { key: 'rmssd', label: 'HRV' },
+  { key: 'rhr', label: 'Resting HR' },
+  { key: 'tst_min', label: 'Sleep' },
+  { key: 'strain', label: 'Strain' },
+  { key: 'readiness', label: 'Readiness' },
+];
+
+export const DEFAULT_TREND_METRIC: MetricKey = 'rmssd';
+
+const RANGE_ALIASES: Record<string, RangeKey> = {
+  '30': '30',
+  '30d': '30',
+  '90': '90',
+  '90d': '90',
+  '180': '180',
+  '180d': '180',
+  '365': '365',
+  '365d': '365',
+  '1y': '365',
+  year: '365',
+  all: 'all',
+  custom: 'custom',
+};
+
+const BUCKET_ALIASES: Record<string, BucketKey> = {
+  day: 'day',
+  daily: 'day',
+  week: 'week',
+  weekly: 'week',
+  month: 'month',
+  monthly: 'month',
+};
+
+/** Parse `?metric=…&range=…&bucket=…` deep links into validated UI state. */
+export function parseTrendsParams(params: URLSearchParams): {
+  metric: MetricKey | null;
+  range: RangeKey | null;
+  bucket: BucketKey | null;
+} {
+  const metricRaw = params.get('metric');
+  const metric =
+    metricRaw && (TREND_METRICS as string[]).includes(metricRaw) ? (metricRaw as MetricKey) : null;
+  const rangeRaw = params.get('range')?.toLowerCase() ?? null;
+  const range = rangeRaw ? RANGE_ALIASES[rangeRaw] ?? null : null;
+  const bucketRaw = params.get('bucket')?.toLowerCase() ?? null;
+  const bucket = bucketRaw ? BUCKET_ALIASES[bucketRaw] ?? null : null;
+  return { metric, range, bucket };
+}
+
+/** Keep HRV as the default unless it has no readings, then fall back to RHR or sleep. */
+export function pickDefaultMetric(
+  summary: Record<string, MetricSummary | undefined> | undefined,
+  preferred: MetricKey = DEFAULT_TREND_METRIC,
+): MetricKey {
+  if (!summary) return preferred;
+  if ((summary[preferred]?.count ?? 0) > 0) return preferred;
+  for (const fallback of ['rhr', 'tst_min'] as MetricKey[]) {
+    if ((summary[fallback]?.count ?? 0) > 0) return fallback;
+  }
+  return preferred;
+}
 
 const CANONICAL_METRIC_KEYS = new Set([
   'readiness',
@@ -290,14 +365,90 @@ function fmtPValue(p: number | null): string {
   return p.toFixed(3);
 }
 
-function SummaryCell({ label, value, accent }: { label: string; value: string; accent?: string }) {
+function plainMetricName(key: MetricKey, meta: MetricMeta): string {
+  switch (key) {
+    case 'rmssd':
+      return 'HRV';
+    case 'rhr':
+      return 'Resting HR';
+    case 'tst_min':
+      return 'Sleep';
+    case 'strain':
+      return 'Strain';
+    case 'readiness':
+      return 'Readiness';
+    default:
+      return meta.short || meta.label;
+  }
+}
+
+function rangePhrase(range: RangeKey): string {
+  switch (range) {
+    case '30':
+      return 'over the last 30 days';
+    case '90':
+      return 'over the last 90 days';
+    case '180':
+      return 'over the last 180 days';
+    case '365':
+      return 'over the last year';
+    case 'all':
+      return 'over your full history';
+    case 'custom':
+    default:
+      return 'in the selected window';
+  }
+}
+
+function bucketHint(bucket: BucketKey): string {
+  if (bucket === 'week') return 'Weekly view smooths daily noise.';
+  if (bucket === 'month') return 'Monthly view shows the long-term direction.';
+  return 'Daily view shows every reading.';
+}
+
+function HeadlineStat({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
-    <div className="px-2.5 py-2.5 sm:px-3 sm:py-3">
-      <p className="text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint sm:text-[9px]">{label}</p>
-      <p className="tnum mt-1 font-mono text-[12px] font-medium sm:text-[13px]" style={{ color: accent ?? '#C6CEDB' }}>
-        {value}
-      </p>
+    <div className="min-w-0">
+      <p className="text-[12px] text-muted">{label}</p>
+      <p className="tnum mt-1.5 text-[22px] font-semibold leading-none tracking-tight text-ink">{value}</p>
+      {sub ? <p className="mt-1.5 text-[11.5px] text-muted">{sub}</p> : null}
     </div>
+  );
+}
+
+function DetailStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0">
+      <p className="text-[11.5px] text-muted">{label}</p>
+      <p className="tnum mt-0.5 text-[13px] font-medium text-ink">{value}</p>
+    </div>
+  );
+}
+
+function ToolAccordion({
+  title,
+  subtitle,
+  children,
+}: {
+  title: string;
+  subtitle?: string;
+  children: ReactNode;
+}) {
+  return (
+    <details className="surface group overflow-hidden">
+      <summary className="ring-focus flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3.5 sm:px-5 [&::-webkit-details-marker]:hidden">
+        <span className="min-w-0">
+          <span className="block text-[15px] font-semibold text-ink">{title}</span>
+          {subtitle ? <span className="mt-0.5 block text-[12.5px] text-muted">{subtitle}</span> : null}
+        </span>
+        <ChevronDown
+          size={16}
+          className="shrink-0 text-muted transition-transform group-open:rotate-180"
+          aria-hidden="true"
+        />
+      </summary>
+      <div className="border-t border-line p-4 sm:p-5">{children}</div>
+    </details>
   );
 }
 
@@ -315,7 +466,7 @@ function ScatterPlot({
   );
   if (!geo) {
     return (
-      <div className="flex h-[260px] items-center justify-center rounded-xl border border-dashed border-line text-[11px] text-muted">
+      <div className="flex h-[260px] items-center justify-center rounded-xl border border-dashed border-line text-[12px] text-muted">
         Not enough paired days for a scatter plot.
       </div>
     );
@@ -325,11 +476,10 @@ function ScatterPlot({
     <div>
       <svg
         viewBox={`0 0 ${geo.width} ${geo.height}`}
-        className="h-auto w-full rounded-xl border border-line bg-[#0A0D13]"
+        className="h-auto w-full rounded-xl bg-[#0A0D13]"
         role="img"
         aria-label={`Scatter plot of ${response.x} against ${response.y}`}
       >
-        {/* grid */}
         {[0, 0.25, 0.5, 0.75, 1].map((t) => {
           const y = geo.pad + t * (geo.height - geo.pad * 2);
           return (
@@ -358,7 +508,6 @@ function ScatterPlot({
             />
           );
         })}
-        {/* axes */}
         <line
           x1={geo.pad}
           x2={geo.width - geo.pad}
@@ -367,7 +516,6 @@ function ScatterPlot({
           stroke="rgba(255,255,255,0.16)"
         />
         <line x1={geo.pad} x2={geo.pad} y1={geo.pad} y2={geo.height - geo.pad} stroke="rgba(255,255,255,0.16)" />
-        {/* linear fit */}
         {geo.fit ? (
           <line
             x1={geo.fit.x1}
@@ -379,7 +527,6 @@ function ScatterPlot({
             strokeDasharray="5 4"
           />
         ) : null}
-        {/* points */}
         {response.points.map((p, i) => (
           <circle
             key={`${p.date}-${i}`}
@@ -394,50 +541,48 @@ function ScatterPlot({
             </title>
           </circle>
         ))}
-        {/* axis labels */}
         <text
           x={geo.width / 2}
           y={geo.height - 8}
           textAnchor="middle"
-          className="fill-[#6B7488]"
-          fontSize={9.5}
-          fontFamily="ui-monospace, monospace"
+          className="fill-[#8A94A6]"
+          fontSize={11}
+          fontFamily="ui-sans-serif, system-ui, sans-serif"
         >
           {METRICS[response.x as MetricKey]?.label ?? response.x}
         </text>
         <text
-          x={11}
+          x={12}
           y={geo.height / 2}
           textAnchor="middle"
-          transform={`rotate(-90 11 ${geo.height / 2})`}
-          className="fill-[#6B7488]"
-          fontSize={9.5}
-          fontFamily="ui-monospace, monospace"
+          transform={`rotate(-90 12 ${geo.height / 2})`}
+          className="fill-[#8A94A6]"
+          fontSize={11}
+          fontFamily="ui-sans-serif, system-ui, sans-serif"
         >
           {METRICS[response.y as MetricKey]?.label ?? response.y}
         </text>
-        {/* min/max ticks */}
-        <text x={geo.pad} y={geo.height - geo.pad + 12} fontSize={8.5} className="fill-[#4A5266]">
+        <text x={geo.pad} y={geo.height - geo.pad + 14} fontSize={11} className="fill-[#5C667A]">
           {fmtNumber(geo.xMin, 1)}
         </text>
         <text
           x={geo.width - geo.pad}
-          y={geo.height - geo.pad + 12}
+          y={geo.height - geo.pad + 14}
           textAnchor="end"
-          fontSize={8.5}
-          className="fill-[#4A5266]"
+          fontSize={11}
+          className="fill-[#5C667A]"
         >
           {fmtNumber(geo.xMax, 1)}
         </text>
-        <text x={geo.pad - 4} y={geo.pad + 4} textAnchor="end" fontSize={8.5} className="fill-[#4A5266]">
+        <text x={geo.pad - 5} y={geo.pad + 4} textAnchor="end" fontSize={11} className="fill-[#5C667A]">
           {fmtNumber(geo.yMax, 1)}
         </text>
         <text
-          x={geo.pad - 4}
+          x={geo.pad - 5}
           y={geo.height - geo.pad}
           textAnchor="end"
-          fontSize={8.5}
-          className="fill-[#4A5266]"
+          fontSize={11}
+          className="fill-[#5C667A]"
         >
           {fmtNumber(geo.yMin, 1)}
         </text>
@@ -445,7 +590,10 @@ function ScatterPlot({
       {legendRegimes.length > 0 ? (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
           {legendRegimes.map((r, idx) => (
-            <span key={`${r.source}-${r.deviceFamily}-${idx}`} className="inline-flex items-center gap-1.5 text-[9.5px] text-muted">
+            <span
+              key={`${r.source}-${r.deviceFamily}-${idx}`}
+              className="inline-flex items-center gap-1.5 text-[11.5px] text-muted"
+            >
               <span className="h-1.5 w-1.5 rounded-full" style={{ background: regimeColor(r, idx) }} />
               {regimeLabel(r)}
             </span>
@@ -456,16 +604,37 @@ function ScatterPlot({
   );
 }
 
-export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => void }) {
+export function TrendsPage({
+  onSelectDay,
+  params,
+}: {
+  onSelectDay: (date: string) => void;
+  params?: URLSearchParams;
+}) {
   const statusQuery = useStatus();
   const status = statusQuery.data;
-  const [range, setRange] = useState<RangeKey>('90');
+
+  const initialParams = useMemo(() => {
+    if (params) return new URLSearchParams(params.toString());
+    if (typeof window === 'undefined') return new URLSearchParams();
+    const hash = window.location.hash;
+    const queryStart = hash.indexOf('?');
+    return new URLSearchParams(queryStart === -1 ? '' : hash.slice(queryStart + 1));
+  }, [params]);
+  const initial = useMemo(() => parseTrendsParams(initialParams), [initialParams]);
+  const initialParamsKey = useMemo(() => initialParams.toString(), [initialParams]);
+
+  const [range, setRange] = useState<RangeKey>(() => initial.range ?? '90');
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
-  const [metric, setMetric] = useState<MetricKey>('readiness');
+  const [metric, setMetric] = useState<MetricKey>(() => initial.metric ?? DEFAULT_TREND_METRIC);
+  const metricTouchedRef = useRef(Boolean(initial.metric));
+  const appliedParamsKeyRef = useRef(initialParamsKey);
   const [ma, setMa] = useState<MaKey>('7');
-  const [bucket, setBucket] = useState<BucketKey>('day');
+  const [bucket, setBucket] = useState<BucketKey>(() => initial.bucket ?? 'day');
   const [compare, setCompare] = useState<CompareKey>('off');
+  const [metricPickerOpen, setMetricPickerOpen] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
 
   const [showAnnotationForm, setShowAnnotationForm] = useState(false);
   const [annDate, setAnnDate] = useState('');
@@ -478,6 +647,18 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
   const [scatterY, setScatterY] = useState<MetricKey>('rmssd');
   const [scatterLag, setScatterLag] = useState(1);
   const [scatterRegime, setScatterRegime] = useState('all');
+
+  useEffect(() => {
+    if (appliedParamsKeyRef.current === initialParamsKey) return;
+    appliedParamsKeyRef.current = initialParamsKey;
+    const parsed = parseTrendsParams(initialParams);
+    if (parsed.metric) {
+      setMetric(parsed.metric);
+      metricTouchedRef.current = true;
+    }
+    if (parsed.range) setRange(parsed.range);
+    if (parsed.bucket) setBucket(parsed.bucket);
+  }, [initialParams, initialParamsKey]);
 
   const daily = status?.dateRanges?.daily ?? null;
   const resolvedTo = range === 'custom' ? customTo || daily?.max || null : daily?.max ?? null;
@@ -504,8 +685,20 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
       : null,
   );
 
+  /* Fall back from HRV only when the user has not explicitly chosen a metric. */
+  useEffect(() => {
+    if (metricTouchedRef.current) return;
+    const summary = query.data?.summary;
+    if (!summary) return;
+    if (metric === DEFAULT_TREND_METRIC && (summary[DEFAULT_TREND_METRIC]?.count ?? 0) === 0) {
+      const fallback = pickDefaultMetric(summary, DEFAULT_TREND_METRIC);
+      if (fallback !== metric) setMetric(fallback);
+    }
+  }, [query.data?.summary, metric]);
+
   const days = query.data?.days ?? [];
   const meta = METRICS[metric];
+  const metricName = plainMetricName(metric, meta);
   const regimes = query.data?.regimeSummaries ?? [];
 
   const chart = useMemo(() => buildTrendChart(days, metric, ma), [days, metric, ma]);
@@ -568,28 +761,42 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
     const shown = meta.display ? meta.display(v) : v;
     return `${fmtNumber(shown, meta.digits)}${withUnit && displayUnit ? ` ${displayUnit}` : ''}`;
   };
+  const fmtRawPlain = (v: number | null) => {
+    if (v === null) return DASH;
+    if (meta.format === 'clock') return fmtClockSec(v);
+    const shown = meta.display ? meta.display(v) : v;
+    return fmtNumber(shown, meta.digits);
+  };
+  const typicalRange =
+    summary && summary.p10 !== null && summary.p90 !== null
+      ? meta.format === 'clock'
+        ? `${fmtClockSec(summary.p10)}–${fmtClockSec(summary.p90)}`
+        : `${fmtRawPlain(summary.p10)}–${fmtRawPlain(summary.p90)}${displayUnit ? ` ${displayUnit}` : ''}`
+      : DASH;
+
+  const takeaway =
+    summary && summary.count > 0
+      ? `${metricName} averaged ${fmtRawSummary(summary.mean, true)} ${rangePhrase(range)}${
+          typicalRange !== DASH ? ` (typical range ${typicalRange})` : ''
+        }. ${bucketHint(bucket)} Vertical markers show sensor changes and milestones.`
+      : summary && summary.count === 0
+        ? `No ${metricName} readings are recorded ${rangePhrase(range)}.${
+            meta.nativeOnly ? ' This sensor metric is still building coverage.' : ''
+          }`
+        : `Loading ${metricName} readings ${rangePhrase(range)}…`;
 
   const tooltip = (idx: number): TooltipContent | null => trendTooltipFor(days, chart, meta, ma, idx);
 
   const comparison = query.data?.comparison ?? null;
   const compareDelta = comparison?.deltas?.[metric] ?? null;
   const comparePct = comparison?.pctDeltas?.[metric] ?? null;
-  const compareGood =
-    compareDelta === null
-      ? null
-      : meta.betterDirection === 'up'
-        ? compareDelta > 0
-        : meta.betterDirection === 'down'
-          ? compareDelta < 0
-          : null;
-  const compareColor = compareGood === null ? '#6B7488' : compareGood ? COLORS.emerald : COLORS.rose;
 
   const sparse = summary ? summary.count < 7 : false;
   const bucketLimited = bucket !== 'day' && !CANONICAL_METRIC_KEYS.has(metric);
 
   const regimeOptions = useMemo(() => {
     const seen = new Set<string>();
-    const out: { value: string; label: string }[] = [{ value: 'all', label: 'All regimes' }];
+    const out: { value: string; label: string }[] = [{ value: 'all', label: 'All sensor periods' }];
     for (const r of regimes) {
       const value = `${r.source}/${r.deviceFamily}`;
       if (seen.has(value)) continue;
@@ -598,6 +805,19 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
     }
     return out;
   }, [regimes]);
+
+  const chooseMetric = (key: MetricKey) => {
+    metricTouchedRef.current = true;
+    setMetric(key);
+    setMetricPickerOpen(false);
+  };
+
+  const coverageLabel = (key: MetricKey): string => {
+    const s = query.data?.summary?.[key];
+    if (!s) return query.data ? 'No data' : '—';
+    if (s.count <= 0) return 'No data';
+    return METRICS[key].nativeOnly ? `${s.count}d native` : `${s.count}d`;
+  };
 
   const changeRange = (next: RangeKey) => {
     if (next === 'custom') {
@@ -675,185 +895,155 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
   const slopeRows = query.data?.slopes ?? [];
 
   return (
-    <div className="anim-in space-y-5">
+    <div className="anim-in space-y-4">
       <section className="surface p-4 sm:p-5">
-        {/* Range + bucket + compare controls */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Segmented value={range} onChange={changeRange} options={RANGE_OPTIONS} />
-            <div className="flex items-center gap-1.5">
-              <input
-                type="date"
-                aria-label="Custom range start"
-                value={shownFrom}
-                onChange={(e) => onFromInput(e.target.value)}
-                className="field h-7 w-[128px] px-2 py-0 font-mono text-[10px]"
+        {/* Clean control bar */}
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Metric">
+            {CORE_METRICS.map((m) => {
+              const active = metric === m.key;
+              return (
+                <button
+                  key={m.key}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => chooseMetric(m.key)}
+                  className={`ring-focus rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
+                    active
+                      ? 'border-line-strong bg-elevated text-ink'
+                      : 'border-line bg-transparent text-muted hover:text-ink'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              aria-expanded={metricPickerOpen}
+              onClick={() => setMetricPickerOpen((v) => !v)}
+              className="ring-focus inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-[12.5px] font-medium text-dim transition-colors hover:border-line-strong hover:text-ink"
+            >
+              All metrics ({TREND_METRICS.length})
+              <ChevronDown
+                size={13}
+                className={`transition-transform ${metricPickerOpen ? 'rotate-180' : ''}`}
+                aria-hidden="true"
               />
-              <span className="text-[10px] text-faint">→</span>
-              <input
-                type="date"
-                aria-label="Custom range end"
-                value={shownTo}
-                onChange={(e) => onToInput(e.target.value)}
-                className="field h-7 w-[128px] px-2 py-0 font-mono text-[10px]"
-              />
-            </div>
+            </button>
           </div>
+
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              <span className="hidden text-[9.5px] uppercase tracking-[0.1em] text-faint sm:inline">Granularity</span>
-              <Segmented size="sm" value={bucket} onChange={setBucket} options={BUCKET_OPTIONS} />
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="hidden text-[9.5px] uppercase tracking-[0.1em] text-faint sm:inline">Compare</span>
-              <Segmented size="sm" value={compare} onChange={setCompare} options={COMPARE_OPTIONS} />
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="hidden text-[9.5px] uppercase tracking-[0.1em] text-faint sm:inline">Moving avg</span>
-              <Segmented
-                value={ma}
-                onChange={setMa}
-                size="sm"
-                options={[
-                  { value: 'none', label: 'Off' },
-                  { value: '7', label: '7d' },
-                  { value: '28', label: '28d' },
-                ]}
+            <Segmented size="sm" value={range} onChange={changeRange} options={RANGE_OPTIONS} />
+            <button
+              type="button"
+              aria-expanded={optionsOpen}
+              onClick={() => setOptionsOpen((v) => !v)}
+              className="ring-focus inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-[12.5px] font-medium text-dim transition-colors hover:border-line-strong hover:text-ink"
+            >
+              Options
+              <ChevronDown
+                size={13}
+                className={`transition-transform ${optionsOpen ? 'rotate-180' : ''}`}
+                aria-hidden="true"
               />
-            </div>
+            </button>
           </div>
         </div>
 
-        {/* Grouped metric selector */}
-        <div className="mt-4 rounded-xl border border-line bg-[#0A0D13]/60 p-3">
-          <div className="grid gap-3 lg:grid-cols-2">
-            {METRIC_GROUPS.map((group) => (
-              <div key={group.id}>
-                <p className="mb-1.5 text-[8.5px] font-semibold uppercase tracking-[0.11em] text-faint">
-                  {group.id}
-                  <span className="ml-1.5 font-mono text-[8px] text-faint/70">{group.keys.length}</span>
-                </p>
-                <div className="flex flex-wrap gap-1">
-                  {group.keys.map((key) => {
-                    const m = METRICS[key];
-                    const active = key === metric;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => setMetric(key)}
-                        title={m.description}
-                        className="ring-focus rounded-full border px-2.5 py-[3px] text-[10.5px] font-medium transition-all"
-                        style={{
-                          color: active ? m.color : '#6B7488',
-                          background: active ? `${m.color}12` : 'transparent',
-                          borderColor: active ? `${m.color}45` : 'rgba(255,255,255,0.07)',
-                        }}
-                      >
-                        <span className="inline-flex items-center gap-1.5">
+        {range === 'custom' ? (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <input
+              type="date"
+              aria-label="Custom range start"
+              value={shownFrom}
+              onChange={(e) => onFromInput(e.target.value)}
+              className="field h-8 w-[140px] px-2 py-0 font-mono text-[11px]"
+            />
+            <span className="text-[11.5px] text-muted">to</span>
+            <input
+              type="date"
+              aria-label="Custom range end"
+              value={shownTo}
+              onChange={(e) => onToInput(e.target.value)}
+              className="field h-8 w-[140px] px-2 py-0 font-mono text-[11px]"
+            />
+          </div>
+        ) : null}
+
+        {/* Collapsible grouped metric picker */}
+        {metricPickerOpen ? (
+          <div className="mt-4 border-t border-line pt-4">
+            <div className="grid gap-x-6 gap-y-4 lg:grid-cols-2">
+              {METRIC_GROUPS.map((group) => (
+                <div key={group.id}>
+                  <p className="mb-2 text-[12px] font-semibold text-dim">{group.id}</p>
+                  <div className="space-y-0.5">
+                    {group.keys.map((key) => {
+                      const m = METRICS[key];
+                      const active = key === metric;
+                      const cov = coverageLabel(key);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => chooseMetric(key)}
+                          className={`ring-focus flex w-full items-start gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                            active ? 'bg-white/[0.05]' : 'hover:bg-white/[0.025]'
+                          }`}
+                        >
                           <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ background: active ? m.color : '#3A4152' }}
+                            className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ background: active ? m.color : '#4A5266' }}
                           />
-                          {m.label}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <span className="min-w-0 flex-1">
+                            <span className="block text-[13px] font-medium text-ink">{m.label}</span>
+                            <span className="mt-0.5 block text-[11.5px] leading-snug text-muted">
+                              {m.description}
+                            </span>
+                          </span>
+                          <span className="tnum shrink-0 rounded-full border border-line bg-raised/60 px-2 py-0.5 text-[11px] text-muted">
+                            {cov}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Collapsible options */}
+        {optionsOpen ? (
+          <div className="mt-4 border-t border-line pt-4">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-muted">Granularity</span>
+                <Segmented size="sm" value={bucket} onChange={setBucket} options={BUCKET_OPTIONS} />
               </div>
-            ))}
-          </div>
-          <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-line pt-2 text-[10px] text-muted">
-            <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: meta.color }}>
-              <span className="h-1.5 w-1.5 rounded-full" style={{ background: meta.color }} />
-              {meta.label}
-            </span>
-            <span>{meta.description}</span>
-            {meta.nativeOnly ? <Pill color={COLORS.teal}>NATIVE GEN5 ONLY</Pill> : null}
-            {meta.betterDirection !== 'neutral' ? (
-              <span className="font-mono text-[9px] text-faint">
-                better: {meta.betterDirection === 'up' ? 'higher' : 'lower'}
-              </span>
-            ) : null}
-          </div>
-        </div>
-
-        {/* Honest calibration / coverage notices */}
-        {query.isLoading && !query.data ? null : bucketLimited ? (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber/25 bg-amber/[0.05] px-3 py-2 text-[10.5px] leading-relaxed text-amber">
-            <span>
-              Weekly/monthly buckets aggregate the canonical metrics only. Switch granularity to Daily to chart{' '}
-              {meta.label}; the summary stats below still use the full daily series.
-            </span>
-          </div>
-        ) : summary && summary.count === 0 ? (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber/25 bg-amber/[0.05] px-3 py-2 text-[10.5px] leading-relaxed text-amber">
-            <span>
-              No {meta.label} values recorded in this range.
-              {meta.nativeOnly ? ' This is a native Gen5-only metric — imported WHOOP history is null until the band calibrates.' : ' Missing measurements stay null rather than zero.'}
-            </span>
-          </div>
-        ) : sparse ? (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-cyan/20 bg-cyan/[0.04] px-3 py-2 text-[10.5px] leading-relaxed text-dim">
-            <span>
-              Sparse coverage: only {summary?.count ?? 0} valid day(s) in this window — treat the trajectory and
-              correlation cautiously.
-            </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-muted">Compare</span>
+                <Segmented size="sm" value={compare} onChange={setCompare} options={COMPARE_OPTIONS} />
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] text-muted">Moving avg</span>
+                <Segmented size="sm" value={ma} onChange={setMa} options={MA_OPTIONS} />
+              </div>
+              <Button variant="secondary" size="sm" onClick={openAnnotationForm} icon={<Plus size={12} />}>
+                Add Milestone
+              </Button>
+            </div>
           </div>
         ) : null}
-
-        {/* Comparison badges */}
-        {compare !== 'off' && comparison ? (
-          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-line bg-[#0A0B10] px-3 py-2">
-            <Pill color={COLORS.cyan}>
-              {comparison.mode === 'yoy' ? 'YEAR-OVER-YEAR' : 'VS PRIOR PERIOD'}
-            </Pill>
-            <span className="font-mono text-[9.5px] text-faint">
-              {comparison.currentFrom} → {comparison.currentTo} vs {comparison.priorFrom} → {comparison.priorTo}
-            </span>
-            {comparison.available ? (
-              <span className="inline-flex items-center gap-2 text-[11px] font-medium" style={{ color: compareColor }}>
-                <span className="tnum font-mono">{formatMetricDelta(compareDelta, meta)}</span>
-                {comparePct !== null ? (
-                  <span className="tnum font-mono text-[10px] text-muted">{fmtSigned(comparePct, 1, '%')}</span>
-                ) : null}
-              </span>
-            ) : (
-              <span className="text-[10.5px] text-muted">{comparison.note}</span>
-            )}
-            {comparison.available && comparison.note ? (
-              <span className="text-[9.5px] text-faint">{comparison.note}</span>
-            ) : null}
-          </div>
-        ) : null}
-
-        {/* Chart header with annotation action */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-[9.5px] text-faint">
-              {from && resolvedTo ? `${from} → ${resolvedTo}` : 'loading range'}
-              {query.isFetching && !query.isLoading ? ' · updating…' : ''}
-            </span>
-            <span className="font-mono text-[9px] text-faint">
-              {bucket === 'day' ? 'Daily points' : bucket === 'week' ? 'Weekly means' : 'Monthly means'}
-            </span>
-          </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={openAnnotationForm}
-            icon={<Plus size={12} />}
-          >
-            Add Milestone / Note
-          </Button>
-        </div>
 
         {showAnnotationForm ? (
-          <div className="mt-3 rounded-xl border border-violet/25 bg-violet/[0.035] p-3">
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-4 border-t border-line pt-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <label className="block">
-                <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">Date</span>
+                <span className="mb-1 block text-[11.5px] text-muted">Date</span>
                 <input
                   type="date"
                   value={annDate}
@@ -862,9 +1052,7 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
                 />
               </label>
               <label className="block">
-                <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">
-                  End date <span className="normal-case tracking-normal">(optional)</span>
-                </span>
+                <span className="mb-1 block text-[11.5px] text-muted">End date (optional)</span>
                 <input
                   type="date"
                   value={annEndDate}
@@ -873,13 +1061,11 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
                 />
               </label>
               <label className="block">
-                <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">
-                  Category
-                </span>
+                <span className="mb-1 block text-[11.5px] text-muted">Category</span>
                 <select
                   value={annCategory}
                   onChange={(e) => setAnnCategory(e.target.value)}
-                  className="field h-8 py-0 text-[11px]"
+                  className="field h-8 py-0 text-[12px]"
                 >
                   {ANNOTATION_CATEGORIES.map((c) => (
                     <option key={c} value={c}>
@@ -889,32 +1075,32 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
                 </select>
               </label>
               <label className="block">
-                <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">Title</span>
+                <span className="mb-1 block text-[11.5px] text-muted">Title</span>
                 <input
                   value={annTitle}
                   onChange={(e) => setAnnTitle(e.target.value)}
                   placeholder="e.g. Started creatine"
-                  className="field h-8 py-0 text-[11px]"
+                  className="field h-8 py-0 text-[12px]"
                 />
               </label>
             </div>
-            <label className="mt-2 block">
-              <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">Notes</span>
+            <label className="mt-3 block">
+              <span className="mb-1 block text-[11.5px] text-muted">Notes</span>
               <input
                 value={annNotes}
                 onChange={(e) => setAnnNotes(e.target.value)}
                 placeholder="Optional context for before/after comparison"
-                className="field h-8 py-0 text-[11px]"
+                className="field h-8 py-0 text-[12px]"
               />
             </label>
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[9.5px] text-faint">
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11.5px] text-muted">
                 Milestones and experiments appear as labeled vertical markers and are evaluated by the N-of-1 impact
                 engine.
               </p>
               <div className="flex items-center gap-2">
                 {createAnnotation.isError ? (
-                  <span className="text-[10px] text-rose">{(createAnnotation.error as Error).message}</span>
+                  <span className="text-[11.5px] text-rose">{(createAnnotation.error as Error).message}</span>
                 ) : null}
                 <Button variant="ghost" size="sm" onClick={() => setShowAnnotationForm(false)}>
                   Cancel
@@ -933,6 +1119,69 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
           </div>
         ) : null}
 
+        {/* Coverage notices */}
+        {query.isLoading && !query.data ? null : bucketLimited ? (
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg bg-amber/[0.06] px-3 py-2.5 text-[12px] leading-relaxed text-amber">
+            <StatusBadge tone="watch" size="sm" label="Bucket limit" />
+            <span>
+              Weekly and monthly buckets aggregate the canonical metrics only. Switch to Daily to chart {metricName};
+              summary statistics still use the full daily series.
+            </span>
+          </div>
+        ) : summary && summary.count === 0 ? (
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg bg-amber/[0.06] px-3 py-2.5 text-[12px] leading-relaxed text-amber">
+            <StatusBadge tone="watch" size="sm" label="No readings" />
+            <span>
+              No {metricName} values recorded in this range.
+              {meta.nativeOnly
+                ? ' This is a native Gen5-only metric — imported WHOOP history is null until the band calibrates.'
+                : ' Missing measurements stay null rather than zero.'}
+            </span>
+          </div>
+        ) : sparse ? (
+          <div className="mt-4 flex items-start gap-2.5 rounded-lg bg-white/[0.03] px-3 py-2.5 text-[12px] leading-relaxed text-dim">
+            <StatusBadge tone="learning" size="sm" label="Sparse coverage" />
+            <span>
+              Only {summary?.count ?? 0} valid day(s) in this window — treat the trajectory and correlations
+              cautiously.
+            </span>
+          </div>
+        ) : null}
+
+        {/* Chart header metadata */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted">
+          <span className="tnum font-mono">
+            {from && resolvedTo ? `${from} → ${resolvedTo}` : 'loading range'}
+            {query.isFetching && !query.isLoading ? ' · updating…' : ''}
+          </span>
+          <span>
+            {bucket === 'day' ? 'Daily points' : bucket === 'week' ? 'Weekly means' : 'Monthly means'}
+          </span>
+        </div>
+
+        {/* Plain-English takeaway directly above the chart */}
+        <div className="mt-3 rounded-xl bg-white/[0.03] px-4 py-3">
+          <p className="text-[13.5px] leading-relaxed text-body">{takeaway}</p>
+          {compare !== 'off' && comparison ? (
+            <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <span className="tnum inline-flex flex-wrap items-center gap-1.5 rounded-full border border-line bg-raised/60 px-2.5 py-1 text-[11.5px] text-dim">
+                <span>{comparison.mode === 'yoy' ? 'vs last year' : 'vs prior period'}</span>
+                {comparison.available ? (
+                  <>
+                    <span className="font-medium text-ink">{formatMetricDelta(compareDelta, meta)}</span>
+                    {comparePct !== null ? <span>{fmtSigned(comparePct, 1, '%')}</span> : null}
+                  </>
+                ) : (
+                  <span>{comparison.note || 'Not enough paired data'}</span>
+                )}
+              </span>
+              <span className="tnum text-[11.5px] text-muted">
+                {comparison.currentFrom} → {comparison.currentTo} vs {comparison.priorFrom} → {comparison.priorTo}
+              </span>
+            </div>
+          ) : null}
+        </div>
+
         <div className="mt-3">
           {query.isLoading && !query.data ? (
             <Skeleton className="h-[300px] w-full rounded-xl" />
@@ -947,7 +1196,9 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
               seams={markers}
               tooltip={tooltip}
               yFmt={yFmt}
-              yDomain={meta.format === 'clock' ? undefined : meta.domain ? [meta.domain[0], meta.domain[1]] : undefined}
+              yDomain={
+                meta.format === 'clock' ? undefined : meta.domain ? [meta.domain[0], meta.domain[1]] : undefined
+              }
             />
           )}
         </div>
@@ -955,220 +1206,210 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
         {/* Annotation chips */}
         {annotations.length > 0 ? (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            <span className="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-faint">Milestones</span>
+            <span className="text-[11.5px] font-medium text-muted">Milestones</span>
             {annotations.map((a) => (
               <span
                 key={a.id}
-                className="inline-flex items-center gap-1.5 rounded-full border border-violet/25 bg-violet/[0.06] px-2 py-[3px] text-[10px] text-dim"
+                className="inline-flex items-center gap-1.5 rounded-full border border-violet/25 bg-violet/[0.06] px-2 py-[3px] text-[11.5px] text-dim"
                 title={a.notes || a.title}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-violet" />
-                <span className="font-mono text-[9px] text-faint">{a.date}</span>
+                <span className="tnum font-mono text-[11px] text-muted">{a.date}</span>
                 <span className="font-medium text-ink">{a.title}</span>
-                <span className="text-[9px] text-faint">{titleCase(a.category)}</span>
+                <span className="text-[11px] text-muted">{titleCase(a.category)}</span>
                 <button
                   type="button"
                   onClick={() => deleteAnnotation.mutate(a.id)}
                   aria-label={`Delete annotation ${a.title}`}
                   title="Delete annotation"
-                  className="ring-focus rounded p-0.5 text-faint transition-colors hover:text-rose"
+                  className="ring-focus rounded p-0.5 text-muted transition-colors hover:text-rose"
                 >
-                  <Trash2 size={10} />
+                  <Trash2 size={11} />
                 </button>
               </span>
             ))}
           </div>
         ) : null}
 
-        <div className="mt-4 grid grid-cols-3 gap-px overflow-hidden rounded-xl border border-line bg-line sm:grid-cols-5 xl:grid-cols-9">
-          <SummaryCell label="Mean" value={fmtRawSummary(summary?.mean ?? null, true)} accent={meta.color} />
-          <SummaryCell label="Min" value={fmtRawSummary(summary?.min ?? null, true)} />
-          <SummaryCell label="Max" value={fmtRawSummary(summary?.max ?? null, true)} />
-          <SummaryCell label="Latest" value={fmtRawSummary(summary?.latest ?? null, true)} accent={meta.color} />
-          <SummaryCell label="P10" value={fmtRawSummary(summary?.p10 ?? null, true)} />
-          <SummaryCell label="Median" value={fmtRawSummary(summary?.p50 ?? null, true)} />
-          <SummaryCell label="P90" value={fmtRawSummary(summary?.p90 ?? null, true)} />
-          <SummaryCell label="28d baseline" value={fmtRawSummary(summary?.baseline28d ?? null, true)} />
-          <SummaryCell label="Valid days" value={summary ? `${summary.count}` : DASH} />
+        {/* Three crisp headline stats */}
+        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-line pt-4 sm:grid-cols-3">
+          <HeadlineStat
+            label="Latest"
+            value={fmtRawSummary(summary?.latest ?? null, true)}
+            sub={summary ? `${summary.count} valid day${summary.count === 1 ? '' : 's'} in range` : 'Waiting for data'}
+          />
+          <HeadlineStat
+            label="Average"
+            value={fmtRawSummary(summary?.mean ?? null, true)}
+            sub={rangePhrase(range)}
+          />
+          <HeadlineStat
+            label="Typical range"
+            value={typicalRange}
+            sub="10th to 90th percentile"
+          />
         </div>
+
+        <MathDisclosure
+          label="Show detailed statistics, monthly slopes & sensor periods"
+          variant="plain"
+          className="mt-4"
+        >
+          <div className="space-y-5">
+            <div>
+              <p className="mb-2.5 text-[12.5px] font-medium text-ink">Summary statistics</p>
+              <div className="grid grid-cols-2 gap-x-5 gap-y-3 sm:grid-cols-4">
+                <DetailStat label="Minimum" value={fmtRawSummary(summary?.min ?? null, true)} />
+                <DetailStat label="Maximum" value={fmtRawSummary(summary?.max ?? null, true)} />
+                <DetailStat label="P10" value={fmtRawSummary(summary?.p10 ?? null, true)} />
+                <DetailStat label="Median" value={fmtRawSummary(summary?.p50 ?? null, true)} />
+                <DetailStat label="P90" value={fmtRawSummary(summary?.p90 ?? null, true)} />
+                <DetailStat label="28-day baseline" value={fmtRawSummary(summary?.baseline28d ?? null, true)} />
+                <DetailStat label="Valid days" value={summary ? `${summary.count}` : DASH} />
+                <DetailStat label="Mean" value={fmtRawSummary(summary?.mean ?? null, true)} />
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[12.5px] font-medium text-ink">Long-term slope (Theil-Sen per month)</p>
+                <span className="tnum text-[11.5px] text-muted">
+                  {slopeRows.filter((s) => s.slopePerMonth !== null).length}/5 estimated
+                </span>
+              </div>
+              {slopeRows.length === 0 ? (
+                <p className="text-[12px] text-muted">Not enough days yet for monthly slopes.</p>
+              ) : (
+                <div className="divide-y divide-white/[0.06]">
+                  {slopeRows.map((s) => {
+                    const m = METRICS[s.metric as MetricKey];
+                    const slope = s.slopePerMonth;
+                    const good = slopeGood(s.metric, slope);
+                    const Arrow = slope != null && slope < 0 ? ArrowDownRight : ArrowUpRight;
+                    const unit = s.metric === 'tst_min' ? 'min/mo' : m?.unit ? `${m.unit}/mo` : '/mo';
+                    const swcUnit = s.metric === 'tst_min' ? 'min' : m?.unit ?? '';
+                    const metricNameForSlope = m
+                      ? plainMetricName(s.metric as MetricKey, m)
+                      : titleCase(s.metric);
+                    return (
+                      <div key={s.metric} className="py-3 first:pt-1 last:pb-1">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                          <span className="inline-flex min-w-[110px] items-center gap-1.5 text-[13px] font-medium text-ink">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ background: m?.color ?? '#8A94A6' }}
+                            />
+                            {metricNameForSlope}
+                          </span>
+                          <span className="tnum inline-flex items-center gap-1 text-[13px] font-medium text-ink">
+                            {slope !== null ? <Arrow size={12} /> : null}
+                            {slope !== null
+                              ? fmtSigned(slope, s.metric === 'strain' ? 2 : 1, unit)
+                              : 'needs 45 valid days'}
+                          </span>
+                          {s.swcPerMonth !== null ? (
+                            <span className="tnum text-[11.5px] text-muted">
+                              SWC {fmtNumber(s.swcPerMonth, s.metric === 'strain' ? 2 : 1)} {swcUnit}/mo
+                            </span>
+                          ) : null}
+                          {s.ciLow !== null && s.ciHigh !== null ? (
+                            <span className="tnum text-[11.5px] text-muted">
+                              95% CI {fmtNumber(s.ciLow, 2)} → {fmtNumber(s.ciHigh, 2)}
+                            </span>
+                          ) : null}
+                          <span className="ml-auto inline-flex items-center gap-2">
+                            <StatusBadge
+                              tone={s.meaningful ? (good === false ? 'watch' : 'good') : 'learning'}
+                              size="sm"
+                              label={s.meaningful ? 'Meaningful shift' : 'Within noise'}
+                            />
+                            <span className="tnum text-[11.5px] text-muted">n={s.n}</span>
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-[12px] leading-relaxed text-dim">{s.interpretation}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[12.5px] font-medium text-ink">Sensor periods &amp; calibration</p>
+                <span className="text-[11.5px] text-muted">
+                  {regimes.length} period{regimes.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              {query.isLoading && !query.data ? (
+                <Skeleton className="h-[130px] w-full rounded-xl" />
+              ) : regimes.length === 0 ? (
+                <p className="text-[12px] text-muted">No sensor periods in this range.</p>
+              ) : (
+                <div className="space-y-3">
+                  {regimes.map((r, idx) => {
+                    const color = regimeColor(r, idx);
+                    const target = r.calibrationTarget > 0 ? r.calibrationTarget : 28;
+                    const pct = Math.max(0, Math.min(100, (r.days / target) * 100));
+                    return (
+                      <div key={`${r.source}-${r.deviceFamily}-${r.algoVersion}-${idx}`} className="rounded-lg bg-white/[0.02] p-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="inline-flex items-center gap-1.5 text-[13px] font-medium text-ink">
+                              <span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
+                              {regimeLabel(r)}
+                            </p>
+                            <p className="tnum mt-1 font-mono text-[11px] text-muted">
+                              {r.source}/{r.deviceFamily || 'unknown'}/v{r.algoVersion}
+                            </p>
+                          </div>
+                          <StatusBadge
+                            tone={r.calibrating ? 'learning' : 'good'}
+                            size="sm"
+                            label={r.calibrating ? `${r.days}/${target} nights` : `${r.days} days calibrated`}
+                          />
+                        </div>
+                        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.05]">
+                          <span
+                            className="block h-full rounded-full"
+                            style={{ width: `${pct}%`, background: r.calibrating ? '#9BA7B8' : color }}
+                          />
+                        </div>
+                        <p className="tnum mt-1.5 text-[11.5px] text-muted">
+                          {r.from && r.to ? `${r.from} → ${r.to}` : 'No date span'} · {r.days} days
+                        </p>
+                        <div className="mt-2.5 grid grid-cols-5 gap-2 border-t border-white/[0.06] pt-2.5">
+                          <DetailStat label="Ready" value={fmtNumber(r.readinessMedian ?? r.readinessMean, 0)} />
+                          <DetailStat label="HRV" value={fmtNumber(r.rmssdMedian ?? r.rmssdMean, 1)} />
+                          <DetailStat label="RHR" value={fmtNumber(r.rhrMedian ?? r.rhrMean, 0)} />
+                          <DetailStat
+                            label="Sleep"
+                            value={fmtSleepHours(r.tstMinMedian ?? r.tstMinMean)}
+                          />
+                          <DetailStat label="Strain" value={fmtNumber(r.strainMedian ?? r.strainMean, 1)} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </MathDisclosure>
       </section>
 
-      {/* Provenance regime breakdown + slopes */}
-      <section className="grid gap-4 xl:grid-cols-2">
-        <div className="surface p-4 sm:p-5">
-          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <p className="label">Provenance regimes</p>
-              <h2 className="mt-0.5 text-[14px] font-semibold text-ink">Same-sensor baselines side by side</h2>
-              <p className="mt-0.5 text-[10.5px] text-muted">
-                Source, device family and algorithm version define separate regimes — medians are never blended.
-              </p>
-            </div>
-            <Pill color={COLORS.violet}>{regimes.length} regime{regimes.length === 1 ? '' : 's'}</Pill>
-          </div>
-          {query.isLoading && !query.data ? (
-            <Skeleton className="h-[150px] w-full rounded-xl" />
-          ) : regimes.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-[11px] text-muted">
-              No provenance regimes in this range.
-            </p>
-          ) : (
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              {regimes.map((r, idx) => {
-                const color = regimeColor(r, idx);
-                const target = r.calibrationTarget > 0 ? r.calibrationTarget : 28;
-                const pct = Math.max(0, Math.min(100, (r.days / target) * 100));
-                return (
-                  <div key={`${r.source}-${r.deviceFamily}-${r.algoVersion}-${idx}`} className="rounded-xl border border-line bg-[#0A0D13] p-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-ink">
-                          <span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
-                          {regimeLabel(r)}
-                        </p>
-                        <p className="mt-0.5 truncate font-mono text-[8.5px] text-faint">
-                          {r.source}/{r.deviceFamily || 'unknown'}/v{r.algoVersion}
-                        </p>
-                      </div>
-                      <Pill color={r.calibrating ? COLORS.amber : COLORS.emerald} className="!text-[8.5px]">
-                        {r.calibrating ? `CALIBRATING ${r.days}/${target}` : `CALIBRATED ${r.days}d`}
-                      </Pill>
-                    </div>
-                    <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/[0.05]">
-                      <span
-                        className="block h-full rounded-full"
-                        style={{ width: `${pct}%`, background: r.calibrating ? COLORS.amber : color }}
-                      />
-                    </div>
-                    <p className="mt-1.5 font-mono text-[9px] text-faint">
-                      {r.from && r.to ? `${r.from} → ${r.to}` : 'no date span'} · {r.days} days
-                    </p>
-                    <div className="mt-2.5 grid grid-cols-5 gap-1.5 border-t border-line pt-2">
-                      <div>
-                        <p className="text-[8px] uppercase tracking-[0.08em] text-faint">Ready</p>
-                        <p className="tnum font-mono text-[10.5px]" style={{ color: COLORS.emerald }}>
-                          {fmtNumber(r.readinessMedian ?? r.readinessMean, 0)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[8px] uppercase tracking-[0.08em] text-faint">HRV</p>
-                        <p className="tnum font-mono text-[10.5px]" style={{ color: COLORS.cyan }}>
-                          {fmtNumber(r.rmssdMedian ?? r.rmssdMean, 1)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[8px] uppercase tracking-[0.08em] text-faint">RHR</p>
-                        <p className="tnum font-mono text-[10.5px]" style={{ color: COLORS.coral }}>
-                          {fmtNumber(r.rhrMedian ?? r.rhrMean, 0)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[8px] uppercase tracking-[0.08em] text-faint">Sleep</p>
-                        <p className="tnum font-mono text-[10.5px] text-dim">
-                          {fmtSleepHours(r.tstMinMedian ?? r.tstMinMean)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[8px] uppercase tracking-[0.08em] text-faint">Strain</p>
-                        <p className="tnum font-mono text-[10.5px] text-dim">
-                          {fmtNumber(r.strainMedian ?? r.strainMean, 1)}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="surface p-4 sm:p-5">
-          <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <p className="label">Long-term drift</p>
-              <h2 className="mt-0.5 text-[14px] font-semibold text-ink">Theil-Sen slope per month</h2>
-              <p className="mt-0.5 text-[10.5px] text-muted">
-                Robust slope with moving-block bootstrap 95% CI and personal SWC (half baseline SD).
-              </p>
-            </div>
-            <Pill color={COLORS.cyan}>{slopeRows.filter((s) => s.slopePerMonth !== null).length}/5 estimated</Pill>
-          </div>
-          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-1">
-            {slopeRows.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-line px-3 py-6 text-center text-[11px] text-muted">
-                Not enough days yet for Theil-Sen slopes.
-              </p>
-            ) : (
-              slopeRows.map((s) => {
-                const m = METRICS[s.metric as MetricKey];
-                const slope = s.slopePerMonth;
-                const good = slopeGood(s.metric, slope);
-                const color = good === null ? '#6B7488' : good ? COLORS.emerald : COLORS.rose;
-                const Arrow = slope != null && slope < 0 ? ArrowDownRight : ArrowUpRight;
-                const unit = s.metric === 'tst_min' ? 'min/mo' : m?.unit ? `${m.unit}/mo` : '/mo';
-                const swcUnit = s.metric === 'tst_min' ? 'min' : m?.unit ?? '';
-                return (
-                  <div key={s.metric} className="rounded-xl border border-line bg-[#0A0D13] px-3 py-2.5">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="inline-flex min-w-[112px] items-center gap-1.5 text-[11px] font-medium text-ink">
-                        <span className="h-1.5 w-1.5 rounded-full" style={{ background: m?.color ?? '#6B7488' }} />
-                        {m?.label ?? titleCase(s.metric)}
-                      </span>
-                      <span className="inline-flex items-center gap-1 font-mono text-[11px]" style={{ color }}>
-                        {slope !== null ? <Arrow size={12} /> : null}
-                        {slope !== null
-                          ? fmtSigned(slope, s.metric === 'strain' ? 2 : 1, unit)
-                          : 'needs 45 valid days'}
-                      </span>
-                      {s.swcPerMonth !== null ? (
-                        <span className="font-mono text-[9.5px] text-faint">
-                          SWC {fmtNumber(s.swcPerMonth, s.metric === 'strain' ? 2 : 1)} {swcUnit}/mo
-                        </span>
-                      ) : null}
-                      {s.ciLow !== null && s.ciHigh !== null ? (
-                        <span className="font-mono text-[9.5px] text-faint">
-                          95% CI {fmtNumber(s.ciLow, 2)} → {fmtNumber(s.ciHigh, 2)}
-                        </span>
-                      ) : null}
-                      <span className="ml-auto inline-flex items-center gap-1.5">
-                        {s.meaningful ? <Pill color={COLORS.cyan} className="!text-[8px]">MEANINGFUL</Pill> : null}
-                        <span className="font-mono text-[9px] text-faint">n={s.n}</span>
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-[10px] leading-relaxed text-muted">{s.interpretation}</p>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* Dual-metric lagged scatter & correlation explorer */}
-      <section className="surface p-4 sm:p-5">
-        <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <p className="label">Correlation explorer</p>
-            <h2 className="mt-0.5 text-[14px] font-semibold text-ink">Dual-metric lagged scatter & correlation</h2>
-            <p className="mt-0.5 text-[10.5px] text-muted">
-              Pick any two metrics and a calendar lag (−7 to +7 days). Positive lag means Y is measured that many days
-              after X.
-            </p>
-          </div>
-          {scatterQuery.data?.regimeWarning ? (
-            <Pill color={COLORS.amber}>MIXED PROVENANCE</Pill>
-          ) : (
-            <Pill color={COLORS.cyan}>SPEARMAN + n_eff</Pill>
-          )}
-        </div>
-
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+      {/* Collapsed secondary tools */}
+      <ToolAccordion
+        title="Compare two metrics (Scatter & Lag)"
+        subtitle="Pick any two metrics and a calendar lag to see how they move together."
+      >
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block">
-            <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">X metric</span>
+            <span className="mb-1 block text-[11.5px] text-muted">X metric</span>
             <select
               value={scatterX}
               onChange={(e) => setScatterX(e.target.value as MetricKey)}
-              className="field h-8 py-0 text-[11px]"
+              className="field h-9 py-0 text-[12px]"
             >
               {METRIC_GROUPS.map((g) => (
                 <optgroup key={g.id} label={g.id}>
@@ -1182,11 +1423,11 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
             </select>
           </label>
           <label className="block">
-            <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">Y metric</span>
+            <span className="mb-1 block text-[11.5px] text-muted">Y metric</span>
             <select
               value={scatterY}
               onChange={(e) => setScatterY(e.target.value as MetricKey)}
-              className="field h-8 py-0 text-[11px]"
+              className="field h-9 py-0 text-[12px]"
             >
               {METRIC_GROUPS.map((g) => (
                 <optgroup key={g.id} label={g.id}>
@@ -1200,8 +1441,13 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
             </select>
           </label>
           <label className="block">
-            <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">
-              Calendar lag · {scatterLag > 0 ? `Y ${scatterLag}d later` : scatterLag < 0 ? `Y ${-scatterLag}d earlier` : 'same day'}
+            <span className="mb-1 block text-[11.5px] text-muted">
+              Calendar lag ·{' '}
+              {scatterLag > 0
+                ? `Y ${scatterLag}d later`
+                : scatterLag < 0
+                  ? `Y ${-scatterLag}d earlier`
+                  : 'same day'}
             </span>
             <input
               type="range"
@@ -1210,15 +1456,16 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
               step={1}
               value={scatterLag}
               onChange={(e) => setScatterLag(Number(e.target.value))}
-              className="w-full accent-cyan"
+              className="mt-2 w-full"
+              style={{ accentColor: '#10B981' }}
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-[8.5px] font-medium uppercase tracking-[0.09em] text-faint">Regime</span>
+            <span className="mb-1 block text-[11.5px] text-muted">Sensor period</span>
             <select
               value={scatterRegime}
               onChange={(e) => setScatterRegime(e.target.value)}
-              className="field h-8 py-0 text-[11px]"
+              className="field h-9 py-0 text-[12px]"
             >
               {regimeOptions.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -1229,102 +1476,56 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
           </label>
         </div>
 
-        <div className="mt-4 grid gap-4 lg:grid-cols-[1.15fr_0.85fr]">
-          <div>
-            {scatterQuery.isLoading && !scatterQuery.data ? (
-              <Skeleton className="h-[260px] w-full rounded-xl" />
-            ) : scatterQuery.isError ? (
-              <ErrorState error={scatterQuery.error} onRetry={() => void scatterQuery.refetch()} />
-            ) : scatterQuery.data ? (
+        {scatterQuery.isLoading && !scatterQuery.data ? (
+          <Skeleton className="mt-4 h-[260px] w-full rounded-xl" />
+        ) : scatterQuery.isError ? (
+          <div className="mt-4">
+            <ErrorState error={scatterQuery.error} onRetry={() => void scatterQuery.refetch()} />
+          </div>
+        ) : scatterQuery.data ? (
+          <>
+            <div className="mt-4">
+              <p className="text-[14px] leading-relaxed text-body">
+                {scatterQuery.data.plainMeaning || 'Not enough paired days for a correlation.'}
+              </p>
+              {scatterQuery.data.regimeWarning ? (
+                <p className="mt-2.5 flex items-start gap-2.5 rounded-lg bg-amber/[0.06] px-3 py-2 text-[12px] leading-relaxed text-amber">
+                  <StatusBadge tone="watch" size="sm" label="Mixed sensor periods" />
+                  <span>{scatterQuery.data.regimeWarning}</span>
+                </p>
+              ) : null}
+              <MathDisclosure label="Show correlation statistics" variant="plain" className="mt-3">
+                <div className="grid grid-cols-2 gap-x-5 gap-y-3 sm:grid-cols-3">
+                  <DetailStat label="Spearman ρ" value={fmtNumber(scatterQuery.data.spearmanR, 2)} />
+                  <DetailStat label="Pearson r" value={fmtNumber(scatterQuery.data.pearsonR, 2)} />
+                  <DetailStat label="p-value" value={fmtPValue(scatterQuery.data.pValue)} />
+                  <DetailStat label="n" value={fmtNumber(scatterQuery.data.n, 0)} />
+                  <DetailStat label="n_eff" value={fmtNumber(scatterQuery.data.nEff, 1)} />
+                  <DetailStat label="Slope" value={fmtNumber(scatterQuery.data.slope, 3)} />
+                </div>
+                <p className="mt-2.5 text-[11.5px] leading-relaxed text-muted">
+                  n_eff discounts autocorrelation and correlation is not proof of cause. Dots are colored by sensor
+                  period.
+                </p>
+              </MathDisclosure>
+            </div>
+            <div className="mt-4">
               <ScatterPlot response={scatterQuery.data} regimes={regimes} />
-            ) : (
-              <div className="flex h-[260px] items-center justify-center rounded-xl border border-dashed border-line text-[11px] text-muted">
-                Pick two metrics to explore their relationship.
-              </div>
-            )}
+            </div>
+          </>
+        ) : (
+          <div className="mt-4 flex h-[260px] items-center justify-center rounded-xl border border-dashed border-line text-[12px] text-muted">
+            Pick two metrics to explore their relationship.
           </div>
+        )}
+      </ToolAccordion>
 
-          <div className="rounded-xl border border-line bg-[#0A0D13] p-4">
-            {scatterQuery.data ? (
-              <>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  <div>
-                    <p className="text-[8.5px] uppercase tracking-[0.09em] text-faint">Spearman ρ</p>
-                    <p className="tnum mt-0.5 font-mono text-[15px] font-semibold text-ink">
-                      {fmtNumber(scatterQuery.data.spearmanR, 2)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[8.5px] uppercase tracking-[0.09em] text-faint">Pearson r</p>
-                    <p className="tnum mt-0.5 font-mono text-[15px] text-dim">
-                      {fmtNumber(scatterQuery.data.pearsonR, 2)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[8.5px] uppercase tracking-[0.09em] text-faint">p-value</p>
-                    <p className="tnum mt-0.5 font-mono text-[15px] text-dim">
-                      {fmtPValue(scatterQuery.data.pValue)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[8.5px] uppercase tracking-[0.09em] text-faint">n</p>
-                    <p className="tnum mt-0.5 font-mono text-[13px] text-dim">{fmtNumber(scatterQuery.data.n, 0)}</p>
-                  </div>
-                  <div>
-                    <p className="text-[8.5px] uppercase tracking-[0.09em] text-faint">n_eff</p>
-                    <p className="tnum mt-0.5 font-mono text-[13px] text-dim">
-                      {fmtNumber(scatterQuery.data.nEff, 1)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[8.5px] uppercase tracking-[0.09em] text-faint">Slope</p>
-                    <p className="tnum mt-0.5 font-mono text-[13px] text-dim">
-                      {fmtNumber(scatterQuery.data.slope, 3)}
-                    </p>
-                  </div>
-                </div>
-                <div className="mt-3 border-t border-line pt-3">
-                  <p className="text-[8.5px] font-semibold uppercase tracking-[0.1em] text-faint">
-                    Plain-English interpretation
-                  </p>
-                  <p className="mt-1 text-[11px] leading-relaxed text-dim">
-                    {scatterQuery.data.plainMeaning || 'Not enough paired days for a correlation.'}
-                  </p>
-                  {scatterQuery.data.regimeWarning ? (
-                    <p className="mt-2 rounded-lg border border-amber/25 bg-amber/[0.05] px-2.5 py-2 text-[10px] leading-relaxed text-amber">
-                      {scatterQuery.data.regimeWarning}
-                    </p>
-                  ) : null}
-                  <p className="mt-2 text-[9px] leading-relaxed text-faint">
-                    n_eff discounts autocorrelation; correlation is not proof of cause. Dots are colored by provenance
-                    regime.
-                  </p>
-                </div>
-              </>
-            ) : (
-              <p className="text-[11px] text-muted">Correlation stats appear once the scatter query returns.</p>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* Period log */}
-      <section className="surface overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
-          <div className="flex items-center gap-2">
-            <SlidersHorizontal size={13} className="text-muted" />
-            <h2 className="text-[12.5px] font-medium text-ink">
-              {bucket === 'day' ? 'Daily log' : bucket === 'week' ? 'Weekly log' : 'Monthly log'}
-            </h2>
-            <span className="rounded border border-line bg-raised px-1.5 py-px font-mono text-[9.5px] text-faint">
-              {days.length} {bucket === 'day' ? 'days' : bucket === 'week' ? 'weeks' : 'months'}
-            </span>
-          </div>
-          <span className="inline-flex items-center gap-1 text-[10px] text-faint">
-            <ArrowUpDown size={10} /> newest first · {bucket === 'day' ? 'click a row for detail' : 'daily view for day detail'}
-          </span>
-        </div>
-
+      <ToolAccordion
+        title={bucket === 'day' ? 'Daily log' : bucket === 'week' ? 'Weekly log' : 'Monthly log'}
+        subtitle={`${days.length} ${bucket === 'day' ? 'days' : bucket === 'week' ? 'weeks' : 'months'} · newest first${
+          bucket === 'day' ? ' · click a row for day detail' : ''
+        }`}
+      >
         <div className="md:hidden">
           {[...days].reverse().map((day) => {
             const r = dayValue(day, 'readiness');
@@ -1337,43 +1538,41 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
                 onClick={() => {
                   if (bucket === 'day') onSelectDay(day.date);
                 }}
-                className="flex w-full items-center gap-3 border-b border-line/60 px-4 py-2.5 text-left transition-colors last:border-b-0 active:bg-white/[0.03]"
+                className="flex w-full items-center gap-3 border-b border-line/60 py-2.5 text-left transition-colors last:border-b-0 active:bg-white/[0.03]"
               >
                 <span
-                  className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border bg-[#0B0F16] font-mono text-[12px] font-semibold"
-                  style={{ color: zone.color, borderColor: `${zone.color}30` }}
+                  className="tnum grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-[#0B0F16] font-mono text-[12px] font-semibold"
+                  style={{ color: r === null ? '#8A94A6' : zone.color }}
                 >
                   {r === null ? DASH : fmtNumber(r, 0)}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[11.5px] font-medium text-dim">{periodLabel(day.date)}</span>
-                  <span className="mt-0.5 flex items-center gap-2 font-mono text-[9px] text-faint">
+                  <span className="block truncate text-[12.5px] font-medium text-ink">{periodLabel(day.date)}</span>
+                  <span className="tnum mt-0.5 flex items-center gap-2 font-mono text-[11px] text-muted">
                     <span>HRV {fmtNumber(dayValue(day, 'rmssd'), 1)}</span>
                     <span>RHR {fmtNumber(dayValue(day, 'rhr'), 0)}</span>
                     <span>{sleep === null ? DASH : `${fmtNumber(sleep / 60, 1)}h`}</span>
                   </span>
                 </span>
                 <SourceBadge source={day.source} imported={day.imported} compact />
-                <ChevronRight size={13} className="text-faint" />
+                <ChevronRight size={13} className="text-muted" />
               </button>
             );
           })}
-          {days.length === 0 ? (
-            <p className="px-4 py-10 text-center text-[11.5px] text-muted">No rows in this range.</p>
-          ) : null}
+          {days.length === 0 ? <p className="py-10 text-center text-[12px] text-muted">No rows in this range.</p> : null}
         </div>
 
-        <div className="hidden max-h-[560px] overflow-auto md:block">
-          <table className="w-full min-w-[720px] border-collapse text-[11.5px]">
+        <div className="hidden max-h-[520px] overflow-auto md:block">
+          <table className="w-full min-w-[720px] border-collapse text-[12px]">
             <thead className="sticky top-0 z-10 bg-[#0B0F16] text-left">
-              <tr className="border-b border-line text-[9px] uppercase tracking-[0.08em] text-faint">
-                <th className="px-4 py-2 font-medium">{bucket === 'day' ? 'Date' : 'Period'}</th>
+              <tr className="border-b border-line text-[11px] text-muted">
+                <th className="px-3 py-2 font-medium">{bucket === 'day' ? 'Date' : 'Period'}</th>
                 <th className="px-3 py-2 text-right font-medium">Readiness</th>
                 <th className="px-3 py-2 text-right font-medium">HRV</th>
                 <th className="px-3 py-2 text-right font-medium">RHR</th>
                 <th className="px-3 py-2 text-right font-medium">Strain</th>
                 <th className="px-3 py-2 text-right font-medium">Sleep</th>
-                <th className="px-3 py-2 text-right font-medium">Eff</th>
+                <th className="px-3 py-2 text-right font-medium">Efficiency</th>
                 <th className="px-3 py-2 font-medium">Source</th>
                 <th className="w-8 px-2 py-2" />
               </tr>
@@ -1381,7 +1580,6 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
             <tbody>
               {[...days].reverse().map((day) => {
                 const r = dayValue(day, 'readiness');
-                const zone = readinessZone(r);
                 const sleep = dayValue(day, 'tst_min');
                 const clickable = bucket === 'day';
                 return (
@@ -1402,26 +1600,34 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
                       clickable ? 'cursor-pointer hover:bg-white/[0.025] focus-visible:bg-white/[0.04]' : ''
                     }`}
                   >
-                    <td className="whitespace-nowrap px-4 py-2">
-                      <span className="font-mono text-[11px] text-dim">
+                    <td className="whitespace-nowrap px-3 py-2">
+                      <span className="tnum font-mono text-[11.5px] text-ink">
                         {clickable ? day.date : periodLabel(day.date)}
                       </span>
                       {clickable ? (
-                        <span className="ml-2 text-[9.5px] text-faint">
+                        <span className="ml-2 text-[11px] text-muted">
                           {new Date(`${day.date}T12:00:00`).toLocaleDateString('en-US', { weekday: 'short' })}
                         </span>
                       ) : null}
                     </td>
-                    <td className="tnum px-3 py-2 text-right font-mono" style={{ color: r === null ? '#4A5266' : zone.color }}>
+                    <td className="tnum px-3 py-2 text-right font-mono text-ink">
                       {fmtNumber(r, 0)}
                     </td>
-                    <td className="tnum px-3 py-2 text-right font-mono text-dim">{fmtNumber(dayValue(day, 'rmssd'), 1)}</td>
-                    <td className="tnum px-3 py-2 text-right font-mono text-dim">{fmtNumber(dayValue(day, 'rhr'), 0)}</td>
-                    <td className="tnum px-3 py-2 text-right font-mono text-dim">{fmtNumber(dayValue(day, 'strain'), 1)}</td>
-                    <td className="tnum px-3 py-2 text-right font-mono text-dim">
+                    <td className="tnum px-3 py-2 text-right font-mono text-ink">
+                      {fmtNumber(dayValue(day, 'rmssd'), 1)}
+                    </td>
+                    <td className="tnum px-3 py-2 text-right font-mono text-ink">
+                      {fmtNumber(dayValue(day, 'rhr'), 0)}
+                    </td>
+                    <td className="tnum px-3 py-2 text-right font-mono text-ink">
+                      {fmtNumber(dayValue(day, 'strain'), 1)}
+                    </td>
+                    <td className="tnum px-3 py-2 text-right font-mono text-ink">
                       {sleep === null ? DASH : `${fmtNumber(sleep / 60, 1)}h`}
                     </td>
-                    <td className="tnum px-3 py-2 text-right font-mono text-dim">{fmtNumber(dayValue(day, 'efficiency'), 0)}</td>
+                    <td className="tnum px-3 py-2 text-right font-mono text-ink">
+                      {fmtNumber(dayValue(day, 'efficiency'), 0)}
+                    </td>
                     <td className="px-3 py-2">
                       <SourceBadge
                         source={day.source}
@@ -1431,14 +1637,14 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
                       />
                     </td>
                     <td className="px-2 py-2 text-right">
-                      <ChevronRight size={13} className="text-faint transition-colors group-hover:text-dim" />
+                      <ChevronRight size={13} className="text-muted transition-colors group-hover:text-dim" />
                     </td>
                   </tr>
                 );
               })}
               {days.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-10 text-center text-[11.5px] text-muted">
+                  <td colSpan={9} className="px-3 py-10 text-center text-[12px] text-muted">
                     No rows in this range.
                   </td>
                 </tr>
@@ -1446,11 +1652,11 @@ export function TrendsPage({ onSelectDay }: { onSelectDay: (date: string) => voi
             </tbody>
           </table>
         </div>
-      </section>
+      </ToolAccordion>
 
-      <p className="text-[10px] text-faint">
-        Metric source: {titleCase(metric)} · seams mark WHOOP → native transitions or algorithm changes · ◆ markers are
-        annotations/milestones · medians are shown per provenance regime, never blended.
+      <p className="text-[11.5px] leading-relaxed text-muted">
+        Metric source: {titleCase(metric)}. Vertical markers show sensor changes or algorithm seams; diamonds mark
+        milestones. Sensor-period medians are shown side by side and never blended.
       </p>
     </div>
   );

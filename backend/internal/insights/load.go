@@ -391,56 +391,43 @@ func computeSessionStatuses(sessions []model.Session, out *LoadAnalysis) {
 func loadNarrative(l LoadAnalysis) (headline, whatItMeans, whatToTry string) {
 	switch {
 	case l.UncoupledRatio != nil && l.UncoupledZone == "overreaching":
-		headline = "Recent training load is spiking above your chronic base"
+		headline = "Recent training load is spiking above your usual weekly base"
 	case l.UncoupledRatio != nil && l.UncoupledZone == "undertraining":
 		headline = "Training load is below your recent base"
+	case l.UncoupledRatio != nil && l.UncoupledZone == "building":
+		headline = "Training load is building above your recent base"
 	case l.UncoupledRatio != nil && l.UncoupledZone == "optimal":
 		headline = "Training load is in a balanced range"
 	case l.MonotonyFlagged:
-		headline = "Training is monotonous and above your personal threshold"
+		headline = "Training sameness is high across your week"
 	default:
 		headline = "Training load is still calibrating"
 	}
-	var parts []string
-	if l.UncoupledRatio != nil && l.Acute7d != nil && l.Chronic28d != nil {
-		parts = append(parts, fmt.Sprintf("Your 7-day acute strain is %.1f against a same-sensor 28-day baseline of %.1f (ratio %.2f, %s).", *l.Acute7d, *l.Chronic28d, *l.UncoupledRatio, l.UncoupledZone))
-	}
-	if l.EWMARatio != nil {
-		parts = append(parts, fmt.Sprintf("The uncoupled EWMA load ratio is %.2f.", *l.EWMARatio))
-	}
-	if l.WeeklyLoad != nil {
-		s := fmt.Sprintf("This week's absolute strain load is %.1f", *l.WeeklyLoad)
-		if l.WeeklyLoadPercentile != nil {
-			s += fmt.Sprintf(" (around the %.0fth percentile of your history)", *l.WeeklyLoadPercentile)
-		}
-		if l.WeeklyLoadDeltaPct != nil {
-			s += fmt.Sprintf(", %+.0f%% versus the previous week", *l.WeeklyLoadDeltaPct)
-		}
-		parts = append(parts, s+".")
-	}
-	if l.Monotony != nil {
-		s := fmt.Sprintf("Training monotony is %.2f with a Foster strain index of %.0f.", *l.Monotony, ptrVal(l.FosterStrain))
-		if l.MonotonyFlagged {
-			s += " That is above your personal 75th percentile — lots of similar days with little easy/hard contrast."
-		}
-		parts = append(parts, s)
-	}
-	if !l.ZonePolarization.Available {
-		parts = append(parts, "Native session zone minutes are not populated yet, so intensity-polarization analysis is unavailable.")
-	} else {
-		parts = append(parts, fmt.Sprintf("Native session zones show %.0f low, %.0f moderate and %.0f high-intensity minutes.", l.ZonePolarization.LowIntensityMin, l.ZonePolarization.ModerateMin, l.ZonePolarization.HighIntensityMin))
-	}
-	whatItMeans = joinSentences(parts)
-	if whatItMeans == "" {
-		whatItMeans = "There is not enough same-sensor strain history yet to judge load balance."
+	switch {
+	case l.MonotonyFlagged && l.UncoupledRatio == nil:
+		whatItMeans = "Your training sameness is high, with little easy-to-hard contrast between days, which can build fatigue."
+	case l.MonotonyFlagged:
+		whatItMeans = "Your 7-day training load is outside your usual base. Training sameness is also high, with little easy-to-hard contrast."
+	case l.UncoupledRatio != nil && l.UncoupledZone == "overreaching":
+		whatItMeans = "Your 7-day training load is well above your usual 28-day level, which can outpace recovery."
+	case l.UncoupledRatio != nil && l.UncoupledZone == "undertraining":
+		whatItMeans = "Your 7-day training load is below your usual 28-day level."
+	case l.UncoupledRatio != nil && l.UncoupledZone == "building":
+		whatItMeans = "Your 7-day training load is building above your usual 28-day level."
+	case l.UncoupledRatio != nil && l.UncoupledZone == "optimal":
+		whatItMeans = "Your 7-day training load is in a healthy range compared with your usual 28-day level."
+	default:
+		whatItMeans = "There is not enough consistent training data yet to judge whether your load is balanced."
 	}
 	switch {
 	case l.MonotonyFlagged:
-		whatToTry = "Break up similar training days with one genuinely easy day or a different intensity, and avoid adding volume while monotony is high."
+		whatToTry = "Break up similar training days with one genuinely easy day or a different intensity."
 	case l.UncoupledZone == "overreaching":
-		whatToTry = "Keep the next 5–7 days noticeably lighter and prioritize sleep so the 7-day load can settle back toward your 28-day base."
+		whatToTry = "Keep the next 5–7 days noticeably lighter and prioritize sleep so your 7-day load can settle."
 	case l.UncoupledZone == "undertraining":
 		whatToTry = "If you feel recovered, add a modest session or two rather than a large jump."
+	case l.UncoupledZone == "building":
+		whatToTry = "Keep the increase gradual and avoid stacking hard days back to back."
 	default:
 		whatToTry = "Keep progressing gradually and aim to keep your 7-day load near your recent 28-day average."
 	}

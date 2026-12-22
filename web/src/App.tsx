@@ -8,7 +8,7 @@ import { UploadPanel } from './components/UploadPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DayDetailDrawer } from './components/DayDetailDrawer';
 import { ShortcutsModal } from './components/ShortcutsModal';
-import { parseHashDay, parseRoute, routeMeta, type Route } from './lib/routes';
+import { buildHash, parseRoute, routeMeta, type NavigateOptions, type Route } from './lib/routes';
 
 const OverviewPage = lazy(() => import('./pages/OverviewPage').then((m) => ({ default: m.OverviewPage })));
 const TrendsPage = lazy(() => import('./pages/TrendsPage').then((m) => ({ default: m.TrendsPage })));
@@ -129,8 +129,9 @@ function UploadModal({
 }
 
 export default function App() {
-  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash));
-  const [selectedDay, setSelectedDay] = useState<string | null>(() => parseHashDay(window.location.hash));
+  const [route, setRoute] = useState<Route>(() => parseRoute(window.location.hash).route);
+  const [selectedDay, setSelectedDay] = useState<string | null>(() => parseRoute(window.location.hash).day);
+  const [routeParams, setRouteParams] = useState<URLSearchParams>(() => parseRoute(window.location.hash).params);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('openstrap.sidebar.collapsed') === '1';
@@ -147,8 +148,10 @@ export default function App() {
 
   useEffect(() => {
     const onHash = () => {
-      setRoute(parseRoute(window.location.hash));
-      setSelectedDay(parseHashDay(window.location.hash));
+      const parsed = parseRoute(window.location.hash);
+      setRoute(parsed.route);
+      setSelectedDay(parsed.day);
+      setRouteParams(parsed.params);
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -170,33 +173,38 @@ export default function App() {
     }
   }, [collapsed]);
 
-  const navigate = useCallback((next: Route) => {
-    const nextHash = `#/${next}`;
+  const navigate = useCallback((next: Route, opts?: NavigateOptions) => {
+    const nextHash = buildHash(next, opts);
     if (window.location.hash !== nextHash) {
       window.location.hash = nextHash;
     }
+    const parsed = parseRoute(nextHash);
     setRoute(next);
-    setSelectedDay(null);
+    setSelectedDay(parsed.day);
+    setRouteParams(parsed.params);
   }, []);
+
+  const preservedParams = useCallback(
+    (exclude: string): Record<string, string> => {
+      const entries: Record<string, string> = {};
+      routeParams.forEach((value, key) => {
+        if (key !== exclude) entries[key] = value;
+      });
+      return entries;
+    },
+    [routeParams],
+  );
 
   const selectDay = useCallback(
     (date: string) => {
-      setSelectedDay(date);
-      const nextHash = `#/${route}?day=${encodeURIComponent(date)}`;
-      if (window.location.hash !== nextHash) {
-        window.location.hash = nextHash;
-      }
+      navigate(route, { day: date, params: preservedParams('day') });
     },
-    [route],
+    [navigate, route, preservedParams],
   );
 
   const closeDay = useCallback(() => {
-    setSelectedDay(null);
-    const nextHash = `#/${route}`;
-    if (window.location.hash !== nextHash) {
-      window.location.hash = nextHash;
-    }
-  }, [route]);
+    navigate(route, { params: preservedParams('day') });
+  }, [navigate, route, preservedParams]);
 
   const openUpload = useCallback(() => {
     setPendingFile(null);
@@ -320,10 +328,10 @@ export default function App() {
             >
               <Suspense fallback={<PageFallback />}>
                 {route === 'overview' ? <OverviewPage onNavigate={navigate} onSelectDay={selectDay} /> : null}
-                {route === 'trends' ? <TrendsPage onSelectDay={selectDay} /> : null}
+                {route === 'trends' ? <TrendsPage onSelectDay={selectDay} params={routeParams} /> : null}
                 {route === 'raw' ? <RawExplorerPage /> : null}
-                {route === 'sleep' ? <SleepWorkoutsPage onSelectDay={selectDay} /> : null}
-                {route === 'insights' ? <InsightsPage onSelectDay={selectDay} /> : null}
+                {route === 'sleep' ? <SleepWorkoutsPage onSelectDay={selectDay} params={routeParams} /> : null}
+                {route === 'insights' ? <InsightsPage onSelectDay={selectDay} params={routeParams} /> : null}
                 {route === 'sql' ? <SqlWorkbenchPage /> : null}
                 {route === 'data' ? <DataManagerPage /> : null}
               </Suspense>
@@ -331,20 +339,20 @@ export default function App() {
           </main>
 
           <footer className="mx-auto w-full max-w-[1480px] px-4 pb-8 pt-2 sm:px-6 lg:px-8">
-            <div className="flex flex-col items-center justify-between gap-2 border-t border-line pt-4 text-[10px] text-faint sm:flex-row">
+            <div className="flex flex-col items-center justify-between gap-2 border-t border-line pt-4 text-[11px] text-muted sm:flex-row">
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-1 w-1 rounded-full bg-emerald" />
                 OpenStrap Local · every byte stays on this machine
               </span>
-              <span className="flex items-center gap-3 font-mono tracking-wide">
-                <span>READ-ONLY API · /api/v1</span>
+              <span className="flex items-center gap-3">
+                <span className="text-muted">Read-only API · /api/v1</span>
                 <button
                   type="button"
                   onClick={() => setShortcutsOpen(true)}
-                  className="ring-focus inline-flex items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[9.5px] text-muted transition-colors hover:border-line-strong hover:text-ink"
+                  className="ring-focus inline-flex items-center gap-1 rounded-md border border-line bg-raised px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:border-line-strong hover:text-ink"
                   aria-label="Show keyboard shortcuts"
                 >
-                  Shortcuts <kbd className="font-mono text-[9px] text-dim">?</kbd>
+                  Shortcuts <kbd className="font-mono text-[10px] text-dim">?</kbd>
                 </button>
               </span>
             </div>

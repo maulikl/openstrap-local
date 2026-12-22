@@ -559,7 +559,7 @@ func periodNote(p PeriodWindowDelta) string {
 		parts = append(parts, fmt.Sprintf("resting HR %s %.1f bpm", dirWord(*p.RHR), math.Abs(*p.RHR)))
 	}
 	if p.TstMin != nil {
-		parts = append(parts, fmt.Sprintf("sleep %s %.0f min", dirWord(*p.TstMin), math.Abs(*p.TstMin)))
+		parts = append(parts, fmt.Sprintf("sleep %s %s", dirWord(*p.TstMin), fmtHoursMin(math.Abs(*p.TstMin))))
 	}
 	if p.Strain != nil {
 		parts = append(parts, fmt.Sprintf("strain %s %.2f", dirWord(*p.Strain), math.Abs(*p.Strain)))

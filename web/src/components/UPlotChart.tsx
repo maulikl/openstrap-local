@@ -356,9 +356,12 @@ export default function UPlotChart({
             const ctx = u.ctx;
             const { left, top, width: pw, height: ph } = u.bbox;
             ctx.save();
-            for (const seam of seams) {
-              const x = u.valToPos(seam.x, 'x');
-              if (x < left || x > left + pw) continue;
+            const visible = seams
+              .map((seam) => ({ seam, x: u.valToPos(seam.x, 'x') }))
+              .filter(({ x }) => x >= left && x <= left + pw)
+              .sort((a, b) => a.x - b.x);
+
+            for (const { x } of visible) {
               ctx.beginPath();
               ctx.setLineDash([3, 4]);
               ctx.lineWidth = 1;
@@ -371,15 +374,35 @@ export default function UPlotChart({
               ctx.arc(x, top + 3, 1.8, 0, Math.PI * 2);
               ctx.fillStyle = 'rgba(255,255,255,0.55)';
               ctx.fill();
-              if (seam.label) {
-                const label = seam.label.length > 28 ? `${seam.label.slice(0, 27)}…` : seam.label;
-                ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
-                ctx.fillStyle = 'rgba(255,255,255,0.38)';
-                const alignRight = x - left > pw * 0.72;
-                ctx.textAlign = alignRight ? 'right' : 'left';
-                ctx.fillText(label, alignRight ? x - 4 : x + 4, top + 14);
-                ctx.textAlign = 'left';
+            }
+
+            // Stagger labels into lanes so nearby seams never collide.
+            ctx.font = '11px ui-sans-serif, system-ui, -apple-system, sans-serif';
+            ctx.fillStyle = 'rgba(255,255,255,0.5)';
+            const laneBoxes: { x1: number; x2: number }[][] = [[], [], []];
+            for (const { seam, x } of visible) {
+              if (!seam.label) continue;
+              const raw = seam.label.length > 28 ? `${seam.label.slice(0, 27)}…` : seam.label;
+              const textW = ctx.measureText(raw).width;
+              const alignRight = x - left > pw * 0.72;
+              const x1 = alignRight ? x - 4 - textW : x + 4;
+              const x2 = x1 + textW;
+              let placedLane = -1;
+              for (let lane = 0; lane < laneBoxes.length; lane += 1) {
+                const y = top + 15 + lane * 13;
+                if (y > top + ph - 2) break;
+                const collides = laneBoxes[lane].some((box) => x1 < box.x2 + 6 && x2 > box.x1 - 6);
+                if (!collides) {
+                  placedLane = lane;
+                  break;
+                }
               }
+              if (placedLane === -1) continue;
+              laneBoxes[placedLane].push({ x1, x2 });
+              const y = top + 15 + placedLane * 13;
+              ctx.textAlign = alignRight ? 'right' : 'left';
+              ctx.fillText(raw, alignRight ? x - 4 : x + 4, y);
+              ctx.textAlign = 'left';
             }
             ctx.restore();
           },
@@ -507,15 +530,15 @@ export default function UPlotChart({
       {showLegend && legendSeries.length > 0 ? (
         <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1">
           {legendSeries.map((s) => (
-            <span key={s.label} className="inline-flex items-center gap-1.5 text-[10.5px] text-muted">
+            <span key={s.label} className="inline-flex items-center gap-1.5 text-[11.5px] text-muted">
               <span className="h-[3px] w-3 rounded-full" style={{ background: s.color }} />
               {s.label}
             </span>
           ))}
           {seams.length > 0 ? (
-            <span className="inline-flex items-center gap-1.5 text-[10.5px] text-faint">
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted">
               <span className="h-3 border-l border-dashed border-white/30" />
-              provenance seam
+              sensor period / milestone
             </span>
           ) : null}
         </div>
@@ -533,7 +556,7 @@ export default function UPlotChart({
           style={{ height }}
         >
           <span className="text-[12px] font-medium text-muted">{emptyMessage}</span>
-          <span className="text-[10.5px] text-faint">Nothing to chart for this range</span>
+          <span className="text-[11.5px] text-faint">Nothing to chart for this range</span>
         </div>
       )}
     </div>

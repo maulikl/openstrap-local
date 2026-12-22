@@ -26,6 +26,7 @@ type InsightCard struct {
 	Evidence    string `json:"evidence"`
 	WhatItMeans string `json:"whatItMeans,omitempty"`
 	WhatToTry   string `json:"whatToTry,omitempty"`
+	Recent      bool   `json:"recent"`
 }
 
 // ACWRCurrent is the latest acute:chronic workload ratio.
@@ -70,6 +71,8 @@ type Anomaly struct {
 	Summary       string          `json:"summary"`
 	PersistedDays int             `json:"persistedDays"`
 	Sustained     bool            `json:"sustained"`
+	Recent        bool            `json:"recent"`
+	DaysAgo       int             `json:"daysAgo"`
 }
 
 // Correlation is one calendar-aligned lagged correlation.
@@ -265,6 +268,17 @@ func computeAnomalies(days, view []model.DayPoint) []Anomaly {
 	for _, d := range view {
 		viewSet[d.Date] = struct{}{}
 	}
+	latestDate := ""
+	for _, d := range days {
+		if d.Date > latestDate {
+			latestDate = d.Date
+		}
+	}
+	for _, d := range view {
+		if d.Date > latestDate {
+			latestDate = d.Date
+		}
+	}
 	out := make([]Anomaly, 0)
 	for _, d := range view {
 		if !usableDay(d) {
@@ -315,6 +329,16 @@ func computeAnomalies(days, view []model.DayPoint) []Anomaly {
 		if score >= 3.5 || hasReadinessAlert(signals) || sustained {
 			severity = "alert"
 		}
+		daysAgo := 0
+		if latestDate != "" {
+			if n := daysBetween(d.Date, latestDate); n > 0 {
+				daysAgo = n
+			}
+		}
+		recent := daysAgo <= 3
+		if !recent {
+			severity = "info"
+		}
 		var parts []string
 		seenPart := map[string]bool{}
 		for _, s := range signals {
@@ -334,6 +358,7 @@ func computeAnomalies(days, view []model.DayPoint) []Anomaly {
 			Date: d.Date, Severity: severity, Score: ptr(score), Source: d.Source,
 			Signals: signals, Summary: strings.Join(parts, ", "),
 			PersistedDays: persisted, Sustained: sustained,
+			Recent: recent, DaysAgo: daysAgo,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Date > out[j].Date })
@@ -691,21 +716,35 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 	}
 	if len(res.Anomalies) > 0 {
 		a := res.Anomalies[0]
-		sev := "info"
-		switch a.Severity {
-		case "alert":
-			sev = "alert"
-		case "watch":
-			sev = "warning"
+		evidence := fmt.Sprintf("%s (%s), combined score %.1f, %s", a.Date, a.Source, ptrVal(a.Score), relativeDayPhrase(a.DaysAgo))
+		if a.Recent {
+			sev := "warning"
+			switch a.Severity {
+			case "alert":
+				sev = "alert"
+			case "warning":
+				sev = "warning"
+			}
+			cards = append(cards, InsightCard{
+				ID: "anomaly-latest", Category: "anomaly", Severity: sev,
+				Title:  fmt.Sprintf("Recovery signals diverged on %s", a.Date),
+				Metric: "readiness", Detail: a.Summary,
+				Evidence:    evidence,
+				WhatItMeans: "Several recovery measurements moved away from your personal baseline on the same day. This is a signal to pay attention to recovery, not a medical diagnosis.",
+				WhatToTry:   "Take it easier over the next 2–3 days, prioritize sleep and fluids, and watch whether the signals return toward baseline.",
+				Recent:      true,
+			})
+		} else {
+			cards = append(cards, InsightCard{
+				ID: "anomaly-latest", Category: "anomaly", Severity: "info",
+				Title:  fmt.Sprintf("Past recovery dip on %s (%d days ago)", a.Date, a.DaysAgo),
+				Metric: "readiness", Detail: a.Summary,
+				Evidence:    evidence,
+				WhatItMeans: "Recovery metrics moved away from baseline on that day; useful as historical context when reviewing training or illness.",
+				WhatToTry:   "Tag what happened around that date in Experiments & Notes so future reviews remember the context.",
+				Recent:      false,
+			})
 		}
-		cards = append(cards, InsightCard{
-			ID: "anomaly-latest", Category: "anomaly", Severity: sev,
-			Title:  fmt.Sprintf("Recovery signals diverged on %s", a.Date),
-			Metric: "readiness", Detail: a.Summary,
-			Evidence:    fmt.Sprintf("%s (%s), combined score %.1f", a.Date, a.Source, *a.Score),
-			WhatItMeans: "Several recovery measurements moved away from your personal baseline on the same day. This is a signal to pay attention to recovery, not a medical diagnosis.",
-			WhatToTry:   "Take it easier today, prioritize sleep and fluids, and watch whether the signals return toward baseline over the next 2–3 days.",
-		})
 	}
 	// Strongest correlation.
 	var best *Correlation
@@ -736,13 +775,25 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 		} else if debt >= 60 {
 			sev = "info"
 		}
+		need := defaultSleepNeedMin
+		if res.SleepArchitecture.SleepNeedMin != nil {
+			need = *res.SleepArchitecture.SleepNeedMin
+		}
+		source := res.SleepArchitecture.SleepNeedSource
+		if source == "" {
+			source = "default_8h"
+		}
+		avgSleep := "n/a"
+		if res.SleepArchitecture.AvgTstMin != nil {
+			avgSleep = fmtHoursMin(*res.SleepArchitecture.AvgTstMin)
+		}
 		cards = append(cards, InsightCard{
 			ID: "sleep-debt", Category: "sleep", Severity: sev,
-			Title:  fmt.Sprintf("%.0f min of sleep debt over 7 days", debt),
-			Metric: "tst_min", Detail: "Compared with a personal nightly need of at least 480 minutes.",
-			Evidence:    fmt.Sprintf("7-day deficit %.0f min; average TST %s min", debt, fptr(res.SleepArchitecture.AvgTstMin)),
-			WhatItMeans: fmt.Sprintf("Over the last 7 days you slept about %.0f minutes less than your nightly need in total.", debt),
-			WhatToTry:   "Protect an extra 30–45 minutes of sleep for the next few nights rather than trying to repay it all at once.",
+			Title:  fmt.Sprintf("%s of sleep debt over 7 days", fmtHoursMin(debt)),
+			Metric: "tst_min", Detail: sleepNeedDetail(res.SleepArchitecture),
+			Evidence:    fmt.Sprintf("7-day shortfall %s; nightly need %s (%s); average sleep %s", fmtHoursMin(debt), fmtHoursMin(need), source, avgSleep),
+			WhatItMeans: fmt.Sprintf("Over the last 7 days you slept %s less than your nightly need in total.", fmtHoursMin(debt)),
+			WhatToTry:   "Protect an extra 30–45 min of sleep for the next few nights rather than trying to repay it all at once.",
 		})
 	}
 	if res.SleepArchitecture.ConsistencyScore != nil {
@@ -763,15 +814,19 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 		})
 	}
 	if res.SleepArchitecture.SocialJetlagMin != nil && *res.SleepArchitecture.SocialJetlagMin >= 60 {
+		shift := *res.SleepArchitecture.SocialJetlagMin
 		cards = append(cards, InsightCard{
 			ID: "social-jetlag", Category: "sleep", Severity: "warning",
-			Title:       fmt.Sprintf("Body-clock shift of %.0f minutes on free days", *res.SleepArchitecture.SocialJetlagMin),
+			Title:       fmt.Sprintf("Body-clock shift of %s on free days", fmtHoursMin(shift)),
 			Metric:      "midsleep_sec",
-			Detail:      fmt.Sprintf("Free-day midsleep is %.0f minutes different from work days.", *res.SleepArchitecture.SocialJetlagMin),
+			Detail:      fmt.Sprintf("Free-day midsleep is %s different from work days.", fmtHoursMin(shift)),
 			Evidence:    fmt.Sprintf("free nights=%d, work nights=%d", res.SleepArchitecture.SocialJetlagFreeNights, res.SleepArchitecture.SocialJetlagWorkNights),
 			WhatItMeans: "Your sleep midpoint moves later on free days, which can feel like jet lag at the start of the work week.",
-			WhatToTry:   "Shift your free-day wake time 20–30 minutes closer to your work-day time and get bright light soon after waking.",
+			WhatToTry:   "Shift your free-day wake time 20–30 min closer to your work-day time and get bright light soon after waking.",
 		})
+	}
+	if card, ok := longitudinalTrendCard(res); ok {
+		cards = append(cards, card)
 	}
 	if res.Autonomic.Pattern != "" && res.Autonomic.Pattern != "calibrating" {
 		sev := "positive"
@@ -788,10 +843,10 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 	if res.LoadAnalysis.Monotony != nil && res.LoadAnalysis.MonotonyFlagged {
 		cards = append(cards, InsightCard{
 			ID: "load-monotony", Category: "load", Severity: "warning",
-			Title:  fmt.Sprintf("Training monotony %.2f is above your personal 75th percentile", *res.LoadAnalysis.Monotony),
+			Title:  fmt.Sprintf("Training sameness is above your personal threshold (%.2f)", *res.LoadAnalysis.Monotony),
 			Metric: "strain", Detail: res.LoadAnalysis.WhatItMeans,
 			Evidence:    fmt.Sprintf("monotony=%.2f, fosterStrain=%s", *res.LoadAnalysis.Monotony, fptr(res.LoadAnalysis.FosterStrain)),
-			WhatItMeans: "Similar training loads every day with little easy/hard contrast can accumulate fatigue.",
+			WhatItMeans: res.LoadAnalysis.WhatItMeans,
 			WhatToTry:   res.LoadAnalysis.WhatToTry,
 		})
 	}
@@ -896,9 +951,145 @@ func buildCards(res *DeterministicResult, days, view []model.DayPoint, byDate ma
 		})
 	}
 	sort.SliceStable(cards, func(i, j int) bool {
-		return severityRank(cards[i].Severity) < severityRank(cards[j].Severity)
+		si, sj := severityRank(cards[i].Severity), severityRank(cards[j].Severity)
+		if si != sj {
+			return si < sj
+		}
+		return cardPriority(cards[i]) < cardPriority(cards[j])
 	})
 	return cards
+}
+
+func sleepNeedDetail(sa SleepArchitecture) string {
+	need := defaultSleepNeedMin
+	if sa.SleepNeedMin != nil {
+		need = *sa.SleepNeedMin
+	}
+	switch sa.SleepNeedSource {
+	case "sleep_need_min":
+		return fmt.Sprintf("Compared with your recorded nightly sleep need of %s.", fmtHoursMin(need))
+	case "personal_28d_median":
+		return fmt.Sprintf("Compared with your personal 28-day median sleep of %s per night.", fmtHoursMin(need))
+	default:
+		return fmt.Sprintf("Compared with a default nightly need of %s.", fmtHoursMin(need))
+	}
+}
+
+func relativeDayPhrase(daysAgo int) string {
+	switch daysAgo {
+	case 0:
+		return "today"
+	case 1:
+		return "1 day ago"
+	default:
+		return fmt.Sprintf("%d days ago", daysAgo)
+	}
+}
+
+// cardPriority orders cards within the same severity: recent/active findings
+// first, then ongoing patterns, then single-day readings, then historical dips.
+func cardPriority(c InsightCard) int {
+	if c.ID == "anomaly-latest" {
+		if c.Recent {
+			return 0
+		}
+		return 4
+	}
+	switch c.ID {
+	case "social-jetlag", "longitudinal-trend", "sleep-debt", "sleep-consistency",
+		"autonomic-pattern", "load-monotony", "workout-impact", "acwr-current", "correlation-top":
+		return 1
+	case "rhr-latest", "hrv-latest":
+		return 2
+	case "raw-signal":
+		return 3
+	default:
+		return 2
+	}
+}
+
+func longitudinalTrendCard(res *DeterministicResult) (InsightCard, bool) {
+	var best *SlopeResult
+	bestScore := -1.0
+	priority := map[string]int{"rmssd": 0, "tst_min": 1, "readiness": 2, "rhr": 3, "strain": 4}
+	for i := range res.Longitudinal.Slopes {
+		sl := &res.Longitudinal.Slopes[i]
+		if !sl.Meaningful || sl.SlopePerMonth == nil {
+			continue
+		}
+		score := math.Abs(*sl.SlopePerMonth)
+		if sl.SWCPerMonth != nil && *sl.SWCPerMonth > 0 {
+			score /= *sl.SWCPerMonth
+		}
+		if best == nil || score > bestScore || (score == bestScore && priority[sl.Metric] < priority[best.Metric]) {
+			best = sl
+			bestScore = score
+		}
+	}
+	if best == nil {
+		return InsightCard{}, false
+	}
+	name := plainMetricName(best.Metric)
+	dir := "rising"
+	if *best.SlopePerMonth < 0 {
+		dir = "falling"
+	}
+	sev := "info"
+	category := "recovery"
+	switch best.Metric {
+	case "rmssd", "readiness":
+		if *best.SlopePerMonth > 0 {
+			sev = "positive"
+		}
+	case "tst_min":
+		category = "sleep"
+		if *best.SlopePerMonth > 0 {
+			sev = "positive"
+		}
+	case "rhr":
+		if *best.SlopePerMonth > 0 {
+			sev = "warning"
+		} else {
+			sev = "positive"
+		}
+	case "strain":
+		category = "load"
+	}
+	whatToTry := "Keep tracking for another two weeks to confirm the trend holds before changing your routine."
+	switch {
+	case best.Metric == "rmssd" && *best.SlopePerMonth < 0:
+		whatToTry = "Protect sleep and keep the next week or two lighter, then re-check whether the trend turns."
+	case best.Metric == "tst_min" && *best.SlopePerMonth < 0:
+		whatToTry = "Protect an extra 30–45 min of sleep for the next few nights and re-check the trend in two weeks."
+	case best.Metric == "rhr" && *best.SlopePerMonth > 0:
+		whatToTry = "Add a lighter recovery day and prioritize sleep for the next week while watching whether resting heart rate settles."
+	}
+	return InsightCard{
+		ID: "longitudinal-trend", Category: category, Severity: sev,
+		Title:  fmt.Sprintf("Your 90-day %s trend is %s", name, dir),
+		Metric: best.Metric,
+		Detail: fmt.Sprintf("A multi-month trend in %s that is larger than your normal day-to-day noise.", name),
+		Evidence: fmt.Sprintf("metric=%s, slopePerMonth=%.3f, ciLow=%s, ciHigh=%s, swcPerMonth=%s, n=%d",
+			best.Metric, *best.SlopePerMonth, fptr(best.CILow), fptr(best.CIHigh), fptr(best.SWCPerMonth), best.N),
+		WhatItMeans: fmt.Sprintf("Across the last 90 days, your %s followed a steady %s trend beyond normal day-to-day noise.", name, dir),
+		WhatToTry:   whatToTry,
+	}, true
+}
+
+func plainMetricName(metric string) string {
+	switch metric {
+	case "rmssd":
+		return "HRV"
+	case "tst_min":
+		return "sleep"
+	case "rhr":
+		return "resting heart rate"
+	case "strain":
+		return "training load"
+	case "readiness":
+		return "readiness"
+	}
+	return metricLabel(metric)
 }
 
 func cardLoadTip(zone string) string {

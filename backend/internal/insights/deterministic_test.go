@@ -229,8 +229,11 @@ func TestDeterministicMultiWeekDataset(t *testing.T) {
 	if len(found.Signals) < 2 {
 		t.Fatalf("anomaly signals = %+v, want >=2 signals", found.Signals)
 	}
-	if found.Severity != "alert" {
-		t.Fatalf("anomaly severity = %q, want alert (score=%v)", found.Severity, found.Score)
+	if found.Severity != "info" {
+		t.Fatalf("stale anomaly severity = %q, want info", found.Severity)
+	}
+	if found.Recent || found.DaysAgo != 8 {
+		t.Fatalf("stale anomaly recent=%v daysAgo=%d, want recent=false daysAgo=8", found.Recent, found.DaysAgo)
 	}
 	if found.Score == nil || *found.Score < 3.5 {
 		t.Fatalf("anomaly score = %v, want >= 3.5", found.Score)
@@ -327,8 +330,20 @@ func TestDeterministicMultiWeekDataset(t *testing.T) {
 	if *sa.AvgRemPct < 15 || *sa.AvgRemPct > 30 || *sa.AvgDeepPct < 12 || *sa.AvgDeepPct > 25 {
 		t.Fatalf("sleep stage percentages = rem %v deep %v", *sa.AvgRemPct, *sa.AvgDeepPct)
 	}
-	if sa.SleepDebt7dMin == nil || math.Abs(*sa.SleepDebt7dMin-320) > 1e-9 {
-		t.Fatalf("SleepDebt7dMin = %v, want 320", sa.SleepDebt7dMin)
+	// Sleep need falls back to the personal 28-day median TST when there are no
+	// realistic sleep_need_min nights; the synthetic sleeper averages 441.59 min.
+	sleepNeed := 441.59267438242466
+	if sa.SleepNeedMin == nil || math.Abs(*sa.SleepNeedMin-sleepNeed) > 1e-6 || sa.SleepNeedSource != "personal_28d_median" {
+		t.Fatalf("SleepNeedMin = %v source=%q, want %.6f personal_28d_median", sa.SleepNeedMin, sa.SleepNeedSource, sleepNeed)
+	}
+	wantDebt7d := 0.0
+	for _, v := range []float64{430, 450, 420, 460, 440, 430, 410} {
+		if v < sleepNeed {
+			wantDebt7d += sleepNeed - v
+		}
+	}
+	if sa.SleepDebt7dMin == nil || math.Abs(*sa.SleepDebt7dMin-wantDebt7d) > 1e-6 {
+		t.Fatalf("SleepDebt7dMin = %v, want %.6f", sa.SleepDebt7dMin, wantDebt7d)
 	}
 	if sa.ConsistencyScore == nil || *sa.ConsistencyScore < 0 || *sa.ConsistencyScore > 100 {
 		t.Fatalf("ConsistencyScore = %v", sa.ConsistencyScore)

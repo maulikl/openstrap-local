@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import * as hooks from '../lib/hooks';
 import { DataManagerPage } from './DataManagerPage';
 
@@ -72,6 +72,18 @@ const regime = {
   strainMedian: 10.1,
 };
 
+const calibratingRegime = {
+  ...regime,
+  source: 'band',
+  deviceFamily: 'gen5',
+  algoVersion: 3,
+  days: 14,
+  from: '2026-12-06',
+  to: '2026-12-19',
+  calibrating: true,
+  calibrationTarget: 28,
+};
+
 function setup() {
   vi.mocked(hooks.useStatus).mockReturnValue({
     data: {
@@ -127,7 +139,7 @@ function setup() {
     data: undefined,
   } as any);
   vi.mocked(hooks.useCohorts).mockReturnValue({
-    data: { regimes: [regime] },
+    data: { regimes: [regime, calibratingRegime] },
     isLoading: false,
     isError: false,
     error: null,
@@ -150,16 +162,20 @@ function setup() {
   vi.mocked(hooks.useRefreshAll).mockReturnValue(vi.fn());
 }
 
-describe('DataManagerPage Wave C2 surfaces', () => {
+describe('DataManagerPage Wave D3 surfaces', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     setup();
   });
 
-  it('renders the latest upload changelog, per-upload diff badges, regimes and domain counts', () => {
+  it('leads with archive health and latest upload changelog beside upload/inbox', () => {
     render(<DataManagerPage />);
 
-    expect(screen.getByText('Latest Upload Changelog')).toBeInTheDocument();
+    expect(screen.getByText('Archive health')).toBeInTheDocument();
+    expect(screen.getByText(/Healthy/)).toBeInTheDocument();
+    expect(screen.getAllByText(/412 days/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/88 sessions/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('Latest upload changelog')).toBeInTheDocument();
     expect(screen.getAllByText('+12 new days').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('2026-12-08 → 2026-12-19')).toBeInTheDocument();
     expect(screen.getAllByText('+4 updated days').length).toBeGreaterThanOrEqual(1);
@@ -167,17 +183,53 @@ describe('DataManagerPage Wave C2 surfaces', () => {
     expect(screen.getAllByText('+1,000').length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText('+500').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('source_switch: whoop_export → band')).toBeInTheDocument();
-    expect(screen.getByText('1 seam')).toBeInTheDocument();
 
-    expect(screen.getByText('Provenance Regimes & Domain Data')).toBeInTheDocument();
-    expect(screen.getByText('whoop_export / whoop4 / v2')).toBeInTheDocument();
-    expect(screen.getByText('400 days')).toBeInTheDocument();
-    expect(screen.getByText('400d calibrated')).toBeInTheDocument();
-    expect(screen.getByText('journal')).toBeInTheDocument();
-    expect(screen.getByText('food_entry')).toBeInTheDocument();
+    expect(screen.getByText('Upload & inbox')).toBeInTheDocument();
+    expect(screen.getByText('Inbox scan')).toBeInTheDocument();
   });
 
-  it('shows an honest empty message when no domain rows exist', () => {
+  it('presents plain-English sensor periods with raw identifiers inside disclosure', () => {
+    render(<DataManagerPage />);
+
+    expect(screen.getByText('Sensor periods & calibration')).toBeInTheDocument();
+    expect(screen.getByText('WHOOP historical import · 400 days')).toBeInTheDocument();
+    expect(screen.getByText('Native Gen5 band · Calibrating (14 of 28 nights)')).toBeInTheDocument();
+    expect(screen.getByText('whoop_export / whoop4 / v2')).toBeInTheDocument();
+    expect(screen.getByText('band / gen5 / v3')).toBeInTheDocument();
+    expect(screen.queryByText(/SAME-SENSOR BASELINES/)).not.toBeInTheDocument();
+  });
+
+  it('collapses technical inventory and linked records inside a closed details section', () => {
+    render(<DataManagerPage />);
+
+    const summary = screen.getByText('Technical Inventory & Storage');
+    const details = summary.closest('details');
+    expect(details).not.toBeNull();
+    expect(details).not.toHaveAttribute('open');
+    expect(screen.getByText('Parquet store')).toBeInTheDocument();
+    expect(screen.getByText('1 Hz rows')).toBeInTheDocument();
+    expect(screen.getByText('Journal')).toBeInTheDocument();
+    expect(screen.getByText('Food entries')).toBeInTheDocument();
+
+    fireEvent.click(summary);
+    expect(details).toHaveAttribute('open');
+  });
+
+  it('keeps upload history clean until technical details are expanded', () => {
+    render(<DataManagerPage />);
+
+    expect(screen.getByText('Upload history')).toBeInTheDocument();
+    expect(screen.getByText('Complete')).toBeInTheDocument();
+    expect(screen.getByText('1 seam')).toBeInTheDocument();
+    expect(screen.queryByText('Upload ID')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show details for latest.db' }));
+    expect(screen.getByText('Upload ID')).toBeInTheDocument();
+    expect(screen.getByText('SHA-256')).toBeInTheDocument();
+    expect(screen.getByText('abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890')).toBeInTheDocument();
+  });
+
+  it('shows an honest empty message when no linked records exist', () => {
     vi.mocked(hooks.useDomain).mockReturnValue({
       data: { counts: {}, rows: [] },
       isLoading: false,
@@ -187,6 +239,6 @@ describe('DataManagerPage Wave C2 surfaces', () => {
     } as any);
     render(<DataManagerPage />);
 
-    expect(screen.getByText('No journal/domain rows in current exports yet')).toBeInTheDocument();
+    expect(screen.getByText('No linked records in these exports yet.')).toBeInTheDocument();
   });
 });

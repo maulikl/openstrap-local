@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import * as hooks from '../lib/hooks';
-import { InsightsPage } from './InsightsPage';
+import { InsightsPage, parseInsightsTab } from './InsightsPage';
 
 vi.mock('../lib/hooks', () => ({
   useAiConfig: vi.fn(),
@@ -60,6 +60,18 @@ const deterministicFixture = {
       summary: 'Resting HR and respiration moved together for three days.',
       persistedDays: 3,
       sustained: true,
+      recent: true,
+    },
+    {
+      date: '2026-11-01',
+      severity: 'alert',
+      score: 2.8,
+      source: 'band',
+      signals: [{ metric: 'rmssd', value: 42, baseline: 58, zScore: -2.1 }],
+      summary: 'An older resolved dip from several weeks ago.',
+      persistedDays: 2,
+      sustained: false,
+      recent: false,
     },
   ],
   correlations: [
@@ -144,58 +156,7 @@ const deterministicFixture = {
     whatItMeans: 'Several recovery signals are mildly above your usual range.',
   },
   longitudinal: {
-    regimes: [
-      {
-        source: 'whoop_export',
-        deviceFamily: 'whoop4',
-        algoVersion: 2,
-        days: 400,
-        from: '2024-01-01',
-        to: '2025-02-04',
-        calibrating: false,
-        calibrationTarget: 28,
-        readiness: 71,
-        readinessMean: 71,
-        readinessMedian: 70,
-        rmssd: 62,
-        rmssdMean: 62,
-        rmssdMedian: 61,
-        rhr: 54,
-        rhrMean: 54,
-        rhrMedian: 54,
-        tstMin: 420,
-        tstMinMean: 420,
-        tstMinMedian: 420,
-        strain: 10.1,
-        strainMean: 10.1,
-        strainMedian: 10.1,
-      },
-      {
-        source: 'band',
-        deviceFamily: 'gen5',
-        algoVersion: 3,
-        days: 12,
-        from: '2026-12-08',
-        to: '2026-12-19',
-        calibrating: true,
-        calibrationTarget: 28,
-        readiness: 68,
-        readinessMean: 68,
-        readinessMedian: 68,
-        rmssd: 58,
-        rmssdMean: 58,
-        rmssdMedian: 58,
-        rhr: 52,
-        rhrMean: 52,
-        rhrMedian: 52,
-        tstMin: 400,
-        tstMinMean: 400,
-        tstMinMedian: 400,
-        strain: 9.8,
-        strainMean: 9.8,
-        strainMedian: 9.8,
-      },
-    ],
+    regimes: [],
     monthlyCohorts: [
       {
         month: '2026-11',
@@ -405,43 +366,121 @@ function defaultHookReturns() {
   vi.mocked(hooks.useDeleteAnnotation).mockReturnValue(mutation());
 }
 
-describe('InsightsPage longitudinal studio', () => {
+describe('InsightsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     defaultHookReturns();
   });
 
-  it('renders deterministic longitudinal panels, calibration and plain-English conclusions', async () => {
+  it('parses tab deep links with friendly aliases', () => {
+    expect(parseInsightsTab(new URLSearchParams('tab=briefs'))).toBe('briefs');
+    expect(parseInsightsTab(new URLSearchParams('tab=experiments'))).toBe('experiments');
+    expect(parseInsightsTab(new URLSearchParams('tab=findings'))).toBe('signals');
+    expect(parseInsightsTab(new URLSearchParams('tab=bogus'))).toBe('signals');
+    expect(parseInsightsTab(new URLSearchParams(''))).toBe('signals');
+  });
+
+  it('renders top priorities, collapsed deep dives and plain-English conclusions', async () => {
     render(<InsightsPage />);
 
-    expect(await screen.findByText('HRV is steady and within your normal range')).toBeInTheDocument();
-    expect(screen.getAllByText('Adapted').length).toBeGreaterThan(0);
+    expect(await screen.findByText('Recovery is steady')).toBeInTheDocument();
+    expect(screen.getByText('Your recovery looks stable right now.')).toBeInTheDocument();
+    expect(screen.getByText(/Keep your usual routine steady\./)).toBeInTheDocument();
+
+    const deepDives = [
+      'Recovery & Early Warning',
+      'Correlations & Relationships',
+      'Monthly Cohorts, Slopes & Seasonality',
+      'Training Load, Weekday Rhythm & Sensor Audit',
+    ];
+    for (const title of deepDives) {
+      const details = screen.getByText(title).closest('details');
+      expect(details).not.toBeNull();
+      expect(details).not.toHaveAttribute('open');
+    }
+
+    const recoveryDetails = screen.getByText('Recovery & Early Warning').closest('details')!;
+    fireEvent.click(within(recoveryDetails).getByText('Recovery & Early Warning'));
+    expect(recoveryDetails).toHaveAttribute('open');
+
+    expect(screen.getByText('HRV is steady and within your normal range')).toBeInTheDocument();
+    expect(screen.getByText(/Adapted/)).toBeInTheDocument();
     expect(screen.getByText('Your nervous system is tolerating current training and life stress.')).toBeInTheDocument();
     expect(screen.getByText(/1\/14 · calibrating/)).toBeInTheDocument();
     expect(screen.getByText(/3\/28 · calibrating/)).toBeInTheDocument();
+    expect(screen.getByText('lnRMSSD 7-day')).toBeInTheDocument();
+    expect(screen.getByText('SWC')).toBeInTheDocument();
+    expect(screen.getByText('CV7')).toBeInTheDocument();
+    expect(screen.getByText('Nocturnal dip (dip_pct)')).toBeInTheDocument();
+    expect(screen.getByText('PRSA-DC (prsa_dc)')).toBeInTheDocument();
 
-    expect(screen.getByText('SUSTAINED · 3d')).toBeInTheDocument();
+    expect(screen.getAllByText('Recent').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Historical').length).toBeGreaterThan(0);
+    expect(screen.getByText('An older resolved dip from several weeks ago.')).toBeInTheDocument();
+    expect(screen.getByText(/Sustained · persisted 3 days/)).toBeInTheDocument();
     expect(screen.getByText(/z \+2\.4/)).toBeInTheDocument();
-    expect(screen.getByText('28-day allostatic load proxy')).toBeInTheDocument();
+    expect(screen.getByText('Cumulative strain proxy · 28-day rolling')).toBeInTheDocument();
     expect(screen.getByText('Several recovery signals are mildly above your usual range.')).toBeInTheDocument();
 
-    expect(screen.getByText('Significant (FDR)')).toBeInTheDocument();
-    expect(screen.getByText('Higher resting HR tends to precede lower next-day readiness.')).toBeInTheDocument();
-    expect(screen.getByText(/calendar-aligned lag 1d · n=72 · n_eff=44\.2/)).toBeInTheDocument();
+    expect(screen.getByText('Likely real')).toBeInTheDocument();
+    expect(screen.getAllByText('Higher resting HR tends to precede lower next-day readiness.').length).toBeGreaterThan(0);
+    expect(screen.getByText('Show correlation statistics')).toBeInTheDocument();
+    expect(screen.getByText('BH-FDR q')).toBeInTheDocument();
 
-    expect(screen.getByText('WHOOP export')).toBeInTheDocument();
-    expect(screen.getByText('Native Gen5')).toBeInTheDocument();
     expect(screen.getByText('2026-11')).toBeInTheDocument();
     expect(screen.getByText('Rising by about 1.42 per month')).toBeInTheDocument();
     expect(screen.getByText('Needs 320 more days for 12-month seasonal decomposition.')).toBeInTheDocument();
-    expect(screen.getByText(/vs\. trailing 28-day same-regime baseline/)).toBeInTheDocument();
-    expect(screen.getByText('Your recovery looks stable right now.')).toBeInTheDocument();
-    expect(screen.getByText('Keep your usual routine steady.')).toBeInTheDocument();
+    expect(screen.getByText(/vs your usual 28-day same-regime baseline/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: '30D' }));
     await waitFor(() => {
       expect(vi.mocked(hooks.useDeterministicInsights).mock.calls.some((c) => c[0] === '30')).toBe(true);
     });
+  });
+
+  it('sorts active findings first, shows all cards on demand, and softens historical alerts', async () => {
+    const cards = [
+      {
+        id: 'old-alert',
+        category: 'anomaly',
+        severity: 'alert',
+        recent: false,
+        title: 'Older resolved dip',
+        detail: 'A historical alert that has already resolved.',
+        whatItMeans: 'This dip resolved weeks ago.',
+      },
+      {
+        id: 'live-warn',
+        category: 'recovery',
+        severity: 'warning',
+        recent: true,
+        title: 'Current recovery watch',
+        detail: 'HRV is down for three days.',
+        whatItMeans: 'Take it easy today.',
+      },
+      { id: 'c3', category: 'sleep', severity: 'positive', title: 'Third card', detail: 'Detail 3.' },
+      { id: 'c4', category: 'load', severity: 'info', title: 'Fourth card', detail: 'Detail 4.' },
+      { id: 'c5', category: 'sleep', severity: 'info', title: 'Fifth card', detail: 'Detail 5.' },
+    ];
+    vi.mocked(hooks.useDeterministicInsights).mockReturnValue({
+      data: { ...deterministicFixture, cards },
+      isLoading: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    } as any);
+
+    render(<InsightsPage />);
+
+    expect(screen.getByText('Current recovery watch')).toBeInTheDocument();
+    expect(screen.queryByText('Older resolved dip')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 5' }));
+    expect(screen.getByText('Older resolved dip')).toBeInTheDocument();
+
+    const historicalArticle = screen.getByText('Older resolved dip').closest('article')!;
+    expect(within(historicalArticle).queryByText('Attention')).not.toBeInTheDocument();
+    expect(within(historicalArticle).getByText('Learning')).toBeInTheDocument();
   });
 
   it('keeps offline briefs and copyable dossier first-class with zero BYOK config', async () => {
@@ -456,21 +495,33 @@ describe('InsightsPage longitudinal studio', () => {
     vi.mocked(hooks.useAnalyzeAi).mockReturnValue({ ...mutation(), mutate } as any);
 
     render(<InsightsPage onSelectDay={() => {}} />);
-    fireEvent.click(screen.getByRole('tab', { name: 'Briefs & AI Analyst' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Offline Briefs & AI' }));
 
-    expect(
-      screen.getByText('Zero-BYOK first: offline briefs and copyable dossiers work with no AI key.'),
-    ).toBeInTheDocument();
-    const offlineButton = screen.getByRole('button', { name: /Generate Offline Brief \(No AI Needed/i });
+    expect(screen.getByText('Brief settings')).toBeInTheDocument();
+    expect(screen.getByText(/Offline briefs and copyable dossiers work with no API key/)).toBeInTheDocument();
+    const offlineButton = screen.getByRole('button', { name: 'Generate Offline Brief' });
     expect(offlineButton).toBeEnabled();
-    expect(screen.getByRole('button', { name: /Generate with BYOK AI/i })).toBeDisabled();
-    expect(
-      screen.getByText('Includes weekly/monthly cohorts, seams, autonomic & sleep regularity stats — zero raw 1 Hz samples'),
-    ).toBeInTheDocument();
-    expect(screen.getByText('Quarterly Review')).toBeInTheDocument();
-    expect(screen.getByText('Seasonality & Drift')).toBeInTheDocument();
-    expect(screen.getByText('Experiment Review')).toBeInTheDocument();
-    expect(screen.getByText('Custom Question')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Generate with BYOK AI' })).toBeDisabled();
+
+    expect(screen.getByRole('button', { name: '90-Day Longitudinal Review' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Executive Summary' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sleep & Body Clock' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Training Load & Pacing' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Custom Question' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Seasonality & Drift' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'More topics' }));
+    expect(screen.getByRole('button', { name: 'Anomaly Audit' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Seasonality & Drift' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Annotations & Experiments' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sleep & Recovery' })).toBeInTheDocument();
+
+    const providerSummary = screen.getByText('Connect optional AI provider (OpenAI / Anthropic / Ollama)');
+    const providerDetails = providerSummary.closest('details')!;
+    expect(providerDetails).not.toHaveAttribute('open');
+    fireEvent.click(providerSummary);
+    expect(providerDetails).toHaveAttribute('open');
+    expect(screen.getByText('Save configuration')).toBeInTheDocument();
 
     fireEvent.click(offlineButton);
     expect(mutate).toHaveBeenCalledTimes(1);
@@ -480,18 +531,18 @@ describe('InsightsPage longitudinal studio', () => {
     expect(await screen.findByText('Your recovery baseline is steady.')).toBeInTheDocument();
     expect(screen.getAllByText('Offline').length).toBeGreaterThan(0);
     expect(screen.getByText(/Question: “How am I doing\?”/)).toBeInTheDocument();
-    expect(screen.getAllByText(/snap-123/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/snapshot snap-123/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /^Copy Prompt \+ Dossier$/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy Prompt + Dossier' }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith('# OpenStrap Prompt\n\nCopy this dossier.');
     });
+  });
 
-    const byokPanel = screen.getByRole('button', { name: /Connect Optional BYOK API \/ Ollama/i });
-    expect(byokPanel).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(byokPanel);
-    expect(byokPanel).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText('Save configuration')).toBeInTheDocument();
+  it('opens the offline briefs tab from a ?tab=briefs deep link', () => {
+    render(<InsightsPage params={new URLSearchParams('tab=briefs')} />);
+    expect(screen.getByText('Brief settings')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Offline Briefs & AI' })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('manages annotations and renders inline N-of-1 impact with regime warning', async () => {
@@ -527,11 +578,15 @@ describe('InsightsPage longitudinal studio', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Analyze Impact' }));
     expect(vi.mocked(hooks.useAnnotationImpact)).toHaveBeenCalledWith('ann_1');
     expect(await screen.findByText('Meaningful improvement above personal noise')).toBeInTheDocument();
-    expect(screen.getByText('Meaningful improvement above personal noise. Largest changes: readiness +5.0.')).toBeInTheDocument();
+    expect(
+      screen.getByText('Meaningful improvement above personal noise. Largest changes: readiness +5.0.'),
+    ).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent(/crosses a sensor\/provenance regime seam/i);
+    expect(screen.getByText('Show statistical test table')).toBeInTheDocument();
     expect(screen.getByText('Hedges g')).toBeInTheDocument();
-    expect(screen.getByText('samples 14 / 14')).toBeInTheDocument();
+    expect(screen.getByText('samples 14 / 14', { exact: false })).toBeInTheDocument();
     expect(screen.getByText('Δ/SWC')).toBeInTheDocument();
-    expect(screen.getByText('Readiness')).toBeInTheDocument();
+    expect(screen.getAllByText('Readiness').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('+5.0 pts').length).toBeGreaterThan(0);
   });
 });
